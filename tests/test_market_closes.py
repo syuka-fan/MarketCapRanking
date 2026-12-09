@@ -283,9 +283,65 @@ def test_partial_closing_coverage_keeps_missing_dates_and_complete_universe_chec
     with pytest.raises(DataError, match="incomplete market coverage"):
         run(provider, settings, tmp_path, now=now)
     assert Store(tmp_path).load(date(2026, 9, 30)) == snapshot
+    report = json.loads((tmp_path / "coverage/2026-09-30.json").read_text())["checks"]
+    assert report["quoted"]["shortfall"] == 0
+    assert report["validated closes"]["shortfall"] == 10
     data["quotes"] = large_bundle()["quotes"][20:]
     with pytest.raises(DataError, match="incomplete market coverage"):
         run(provider, settings, tmp_path, now=now)
+
+    report = json.loads((tmp_path / "coverage/2026-09-30.json").read_text())["checks"]
+    assert report["quoted"]["shortfall"] == 14
+    assert report["validated closes"]["shortfall"] == 0
+
+    published = tmp_path / "site"
+    export_site(tmp_path, published)
+    index = json.loads((published / "index.json").read_text())
+    assert index["status"]["state"] == "error"
+    assert index["dates"][-1] == snapshot["trade_date"]
+    with (published / "latest-rankings.csv").open() as rankings:
+        assert [r["ticker"] for r in csv.DictReader(rankings)] == [
+            r["ticker"] for r in snapshot["rankings"]
+        ]
+
+
+@pytest.mark.parametrize("invalid", [None, "exchange", "share_date", "price_date", "missing_price"])
+def test_missing_screener_ticker_requires_matching_price_and_shares(
+    tmp_path, settings, now, monkeypatch, invalid
+):
+    from marketcap.providers.supplements import STOCK_COLUMNS
+
+    data = bundle()
+    data["quotes"] = data["quotes"][1:]
+    data["closing_prices"] = closing_evidence(data)
+    exchange = "NYSE" if invalid == "exchange" else "NASDAQ"
+    data["stock_shares"] = {
+        "columns": STOCK_COLUMNS,
+        "totalCount": 1,
+        "data": [
+            {"s": f"{exchange}:ALPHA", "d": ["ALPHA", "stock", "common", 100, "USD", exchange]}
+        ],
+        "captured_at": "2026-09-29T21:00:00+00:00"
+        if invalid == "share_date"
+        else data["captured_at"],
+    }
+    if invalid == "price_date":
+        data["closing_prices"]["prices"][0]["trade_date"] = "2026-09-29"
+    if invalid == "missing_price":
+        data["closing_prices"]["prices"] = []
+    provider = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(provider, "fetch_bundle", lambda day: data)
+    if invalid:
+        with pytest.raises(DataError, match="incomplete market coverage"):
+            run(provider, settings, tmp_path, now=now)
+        assert not Store(tmp_path).dates()
+    else:
+        run(provider, settings, tmp_path, now=now)
+        snapshot = Store(tmp_path).load(date(2026, 9, 30))
+        assert snapshot["coverage"]["supplemented_tickers"] == ["ALPHA"]
+        assert snapshot["coverage"]["screener_quoted_eligible"] == 2
+        row = next(r for r in snapshot["rankings"] if r["ticker"] == "ALPHA")
+        assert (row["market_cap_usd"], row["shares_source"]) == ("1200.00", "TradingView")
 
 
 @pytest.mark.parametrize("provisional", [True, False])

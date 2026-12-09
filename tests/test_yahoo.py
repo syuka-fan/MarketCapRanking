@@ -274,7 +274,7 @@ def test_duplicate_pagination_does_not_publish_an_incomplete_universe(
 ):
     provider = YahooProvider(replace(settings, max_retries=0), tmp_path)
     monkeypatch.setattr(provider, "screen", lambda offset: {"total": 2, "quotes": [quote()]})
-    with pytest.raises(DataError, match="Duplicate or incomplete"):
+    with pytest.raises(DataError, match="Duplicate Yahoo equity ticker ALPHA at page offset 1"):
         provider.fetch_universe(require_closed=True)
 
 
@@ -317,5 +317,32 @@ def test_intraday_small_total_change_still_requires_exact_final_size_and_unique_
     assert result["reported_totals"] == [2, 3]
     assert len(result["quotes"]) == result["reported_total"] == 3
     pages[1]["quotes"][0] = quote()
-    with pytest.raises(DataError, match="Duplicate or incomplete"):
+    with pytest.raises(DataError, match="Duplicate Yahoo equity ticker ALPHA at page offset 1"):
         provider.fetch_universe()
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_duplicate_stops_page_scan_and_retries_only_affected_screener(
+    tmp_path, settings, monkeypatch, recovers
+):
+    provider = YahooProvider(replace(settings, max_retries=1), tmp_path)
+    offsets = []
+
+    def screen(offset, *, etf):
+        assert etf
+        offsets.append(offset)
+        if recovers and len(offsets) == 3:
+            return {"total": 1, "quotes": [quote("ETF")]}
+        return {"total": 8, "quotes": [quote("DUP")]}
+
+    monkeypatch.setattr(provider, "screen", screen)
+    monkeypatch.setattr(provider, "_text", lambda url: "directory")
+    monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
+    if recovers:
+        result = provider._stable_universe(require_closed=True, etf=True)
+        assert [row["symbol"] for row in result["quotes"]] == ["ETF"]
+        assert offsets == [0, 1, 0]
+    else:
+        with pytest.raises(DataError, match="Duplicate Yahoo ETF ticker DUP at page offset 1"):
+            provider._stable_universe(require_closed=True, etf=True)
+        assert offsets == [0, 1, 0, 1]

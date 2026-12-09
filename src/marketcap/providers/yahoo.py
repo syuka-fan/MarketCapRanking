@@ -8,11 +8,12 @@ import csv
 import hashlib
 import io
 import json
+import math
 import random
 import re
 import time
 from datetime import UTC, date, datetime
-from decimal import ROUND_HALF_UP, localcontext
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -278,12 +279,14 @@ def coverage_by_type(listings: dict, valid: dict, settings: Settings) -> dict:
 
 
 def validate_closed_quote(
-    quote: dict, day: date, now: datetime, daily_close: dict | None = None
+    quote: dict, day: date, now: datetime, daily_close: dict | None = None, *, dated_only=False
 ) -> None:
     symbol = quote.get("symbol", "unknown")
     if quote.get("currency") != "USD" or quote.get("quoteType") not in {"EQUITY", "ETF"}:
         raise DataError(f"{symbol}: unsupported currency or instrument type")
-    if quote.get("marketState") not in {"POST", "POSTPOST", "PRE", "PREPRE", "CLOSED"}:
+    if quote.get("marketState") not in {"POST", "POSTPOST", "PRE", "PREPRE", "CLOSED"} and not (
+        dated_only and daily_close is not None and "marketState" not in quote
+    ):
         raise DataError(f"{symbol}: regular session is still open; refusing intraday rankings")
     close = sessions(day, day).get(day)
     if not close or now < close:
@@ -315,6 +318,64 @@ def validate_closed_quote(
             raise DataError(f"{symbol}: regular-market timestamp is outside the closing session")
     positive(quote.get("regularMarketPrice"), f"{symbol} regular close")
     ticker_capitalization(quote)
+
+
+def supplement_missing_closes(bundle, listings, missing, prices, captured, day):
+    """Pair exact listings with this capture's dated price and share evidence."""
+    recovered = {}
+    exchanges = {"XNAS": "NASDAQ", "XNYS": "NYSE", "BATS": "CBOE", "XASE": "AMEX"}
+    for key, read_units in (("etf_shares", etf_units), ("stock_shares", stock_units)):
+        table = bundle.get(key, {})
+        if not table.get("captured_at"):
+            continue
+        measured = datetime.fromisoformat(table["captured_at"])
+        if (
+            measured.tzinfo is None
+            or measured > captured
+            or latest_completed(measured) != day
+            or regular_session_open(measured)
+        ):
+            continue
+        candidates = missing & prices.keys()
+        matched = []
+        for row in table["data"]:
+            ticker, kind, _, _, _, exchange = row["d"]
+            if ticker not in candidates:
+                continue
+            listing = listings[ticker]
+            expected_kind = {"ETF": "fund", "ADR": "dr", "CS": "stock"}[listing["security_type"]]
+            if (
+                kind == expected_kind
+                and (key == "etf_shares") == (kind == "fund")
+                and exchanges.get(listing["exchange"]) == exchange
+                and row["s"] == f"{exchange}:{ticker}"
+            ):
+                matched.append(row)
+        if not matched:
+            continue
+        # select_universe already validated the full tables. Read quantities only
+        # from the exact exchange-qualified rows selected for recovery.
+        units = read_units({**table, "totalCount": len(matched), "data": matched})
+        for ticker, shares in units.items():
+            listing = listings[ticker]
+            price = prices[ticker]
+            quote = {
+                "symbol": ticker,
+                "longName": listing["listing_name"],
+                "quoteType": "ETF" if listing["security_type"] == "ETF" else "EQUITY",
+                "currency": price["currency"],
+                "regularMarketPrice": price["close"],
+                "closing_price_basis": price["price_basis"],
+                "sharesOutstanding": shares,
+                "shares_source": "TradingView",
+            }
+            try:
+                validate_closed_quote(quote, day, captured, price, dated_only=True)
+                issuer_name(quote)
+            except DataError:
+                continue
+            recovered[ticker] = quote
+    return recovered
 
 
 class YahooProvider:
@@ -429,10 +490,10 @@ class YahooProvider:
         for attempt in range(self.settings.max_retries + 1):
             try:
                 return self._fetch_universe(require_closed=require_closed, etf=etf)
-            except UniverseChanged:
+            except UniverseChanged as exc:
                 if attempt == self.settings.max_retries or self.budget.stop_reason:
                     raise
-                print("Yahoo listing set changed; restarting the affected screener", flush=True)
+                print(f"{exc}; restarting the affected screener", flush=True)
                 time.sleep(3 * (attempt + 1))
         raise DataError("No complete Yahoo universe received")
 
@@ -443,6 +504,8 @@ class YahooProvider:
         from moving a security between pages. Rank the completed result by cap.
         """
         quotes = []
+        seen = set()
+        screener = "ETF" if etf else "equity"
         expected = None
         reported_totals = []
         while expected is None or len(quotes) < expected:
@@ -468,11 +531,19 @@ class YahooProvider:
             liquid = next((q for q in page if q.get("marketState") == "REGULAR"), None)
             if require_closed and liquid:
                 raise DataError("US regular session is open; collect after close, before next open")
+            for row in page:
+                symbol = row.get("symbol")
+                if not isinstance(symbol, str) or not symbol.strip():
+                    raise DataError(f"Missing Yahoo {screener} ticker at offset {len(quotes)}")
+                if symbol in seen:
+                    raise UniverseChanged(
+                        f"Duplicate Yahoo {screener} ticker {symbol} at page offset {len(quotes)}"
+                    )
+                seen.add(symbol)
             quotes.extend(page)
             print(f"Yahoo universe: {len(quotes)}/{expected} tickers", flush=True)
-        symbols = [q.get("symbol") for q in quotes]
-        if len(symbols) != len(set(symbols)) or len(quotes) != expected:
-            raise UniverseChanged("Duplicate or incomplete Yahoo pagination")
+        if len(quotes) != expected:
+            raise UniverseChanged(f"Yahoo {screener} returned {len(quotes)}/{expected} rows")
         nasdaq = self._text("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt")
         other = self._text("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
         return {
@@ -535,6 +606,21 @@ class YahooProvider:
                 excluded.append({"ticker": ticker, "reason": str(exc)})
             else:
                 validated[ticker] = quote
+        total = self.coverage["directory_eligible"]
+        if not total:
+            raise DataError(f"{day}: no eligible directory tickers")
+        quoted = self.coverage["quoted_eligible"]
+        if closing_prices and quoted / total < self.settings.minimum_quote_coverage:
+            missing = set(self.coverage["unquoted_tickers"])
+            recovered = supplement_missing_closes(
+                bundle, listings, missing, closing_prices, captured, date.fromisoformat(day)
+            )
+            validated.update(recovered)
+            self.coverage["screener_quoted_eligible"] = quoted
+            self.coverage["supplemented_tickers"] = sorted(recovered)
+            self.coverage["unquoted_tickers"] = sorted(missing - recovered.keys())
+            quoted += len(recovered)
+            self.coverage["quoted_eligible"] = quoted
         self.coverage["excluded_quotes"] = excluded
         self.coverage["rankable_tickers"] = len(validated)
         self.coverage["by_type"] = coverage_by_type(listings, validated, self.settings)
@@ -545,16 +631,27 @@ class YahooProvider:
         self.coverage["minimum_closing_quote_coverage"] = (
             self.settings.minimum_closing_quote_coverage
         )
-        atomic_json(self.root / "coverage" / f"{day}.json", self.coverage)
-        if (
-            self.coverage["quoted_eligible"] / self.coverage["directory_eligible"]
-            < self.settings.minimum_quote_coverage
-            or self.coverage["valid_quote_ratio"] < self.settings.minimum_closing_quote_coverage
+        checks = {}
+        for name, count, threshold in (
+            ("quoted", quoted, self.settings.minimum_quote_coverage),
+            ("validated closes", len(validated), self.settings.minimum_closing_quote_coverage),
         ):
-            raise DataError(
-                f"Only {len(validated)}/{self.coverage['directory_eligible']} eligible tickers "
-                "have validated closing quotes; refusing incomplete market coverage"
+            required = math.ceil(Decimal(str(threshold)) * total)
+            checks[name] = {
+                "count": count,
+                "total": total,
+                "minimum": threshold,
+                "shortfall": max(0, required - count),
+            }
+        self.coverage["checks"] = checks
+        atomic_json(self.root / "coverage" / f"{day}.json", self.coverage)
+        if any(check["shortfall"] for check in checks.values()):
+            detail = ", ".join(
+                f"{name} {c['count']}/{total} ({c['count'] / total:.2%}, "
+                f"minimum {c['minimum']:.2%}, shortfall {c['shortfall']})"
+                for name, c in checks.items()
             )
+            raise DataError(f"{day}: incomplete market coverage: {detail}")
         selected = validated
         if not selected:
             raise DataError("No eligible common stocks in Yahoo's listing coverage")

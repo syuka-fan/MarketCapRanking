@@ -41,6 +41,7 @@ jobs:
     outputs:
       collection_outcome: ${{ steps.collect.outcome }}
       publication_id: ${{ steps.verify.outputs.publication_id }}
+      ranking_date: ${{ steps.verify.outputs.ranking_date }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -71,6 +72,7 @@ jobs:
           PYTHONUNBUFFERED: '1'
         shell: bash
         run: |
+          touch "$RUNNER_TEMP/collection-start"
           args=(--data-dir .marketcap-data/ticker-v2 --allow-provisional)
           if [[ -n "$FROM_DATE" ]]; then args+=(--from "$FROM_DATE" --max-requests 800); fi
           if [[ -n "$TO_DATE" ]]; then args+=(--to "$TO_DATE"); fi
@@ -86,13 +88,29 @@ jobs:
           python - <<'PY'
           import json, os
           from pathlib import Path
+          started = (Path(os.environ['RUNNER_TEMP']) / 'collection-start').stat().st_mtime_ns
+          root = Path('.marketcap-data/ticker-v2')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              for filename in ('status.json', 'close-status.json'):
-                  path = Path('.marketcap-data/ticker-v2') / filename
-                  status = json.loads(path.read_text()) if path.exists() else {'state': 'error'}
+              for filename in ('close-status.json', 'status.json'):
+                  path = root / filename
+                  if not path.exists() or path.stat().st_mtime_ns < started:
+                      continue
+                  status = json.loads(path.read_text())
                   summary.write(f'## {filename}\n\n')
-                  for key, value in status.items():
-                      summary.write(f'- **{key}**: `{value}`\n')
+                  for key in ('state', 'expected_trade_date', 'start_date', 'end_date',
+                              'updated_dates', 'unrecoverable_dates', 'error'):
+                      if key in status:
+                          summary.write(f'- **{key}**: `{status[key]}`\n')
+              for path in sorted((root / 'coverage').glob('*.json')):
+                  if path.stat().st_mtime_ns < started:
+                      continue
+                  coverage = json.loads(path.read_text())
+                  for name, check in coverage.get('checks', {}).items():
+                      n, total = check['count'], check['total']
+                      outcome = 'FAIL' if check['shortfall'] else 'PASS'
+                      summary.write(f"- {path.stem} {name} ({outcome}): {n}/{total} ({n/total:.2%}), "
+                                    f"minimum {check['minimum']:.2%}, "
+                                    f"shortfall {check['shortfall']}\n")
           PY
       - name: Export last validated data and current status
         run: marketcap export --data-dir .marketcap-data/ticker-v2
@@ -111,6 +129,7 @@ jobs:
           data = json.loads(Path('web/dist/data/index.json').read_text())
           assert data['is_demo'] is False, 'Refusing to publish fictional test data'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"ranking_date={data['dates'][-1]}\n")
               output.write(f"publication_id={data['publication_id']}\n")
           PY
       - uses: actions/upload-pages-artifact@v4
@@ -148,8 +167,14 @@ jobs:
         env:
           COLLECT_JOB: ${{ needs.collect.result }}
           COLLECT_STEP: ${{ needs.collect.outputs.collection_outcome }}
+          RANKING_DATE: ${{ needs.collect.outputs.ranking_date }}
           DEPLOY_JOB: ${{ needs.deploy.result }}
         run: |
+          echo "- Ranking collection: $COLLECT_STEP" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Pages deployment and live verification: $DEPLOY_JOB" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DEPLOY_JOB" == success ]]; then
+            echo "- Published ranking date: $RANKING_DATE" >> "$GITHUB_STEP_SUMMARY"
+          fi
           test "$COLLECT_JOB" = success
           test "$COLLECT_STEP" = success
           test "$DEPLOY_JOB" = success
