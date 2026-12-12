@@ -6,27 +6,128 @@ import hashlib
 import io
 import json
 import math
+import os
 import time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-def verify(location: str, publication_id: str | None = None) -> dict:
-    def read(filename):
-        if location.startswith(("http://", "https://")):
-            request = Request(
-                f"{location.rstrip('/')}/{filename}?check={time.time_ns()}",
-                headers={"Cache-Control": "no-cache", "User-Agent": "MarketCapRanking-check"},
-            )
-            with urlopen(request, timeout=30) as response:
-                return response.read().decode()
-        return (Path(location) / filename).read_bytes().decode()
+class PublicationTimeout(TimeoutError):
+    """The public index did not confirm the expected deployment before the deadline."""
 
-    index = json.loads(read("index.json"))
+
+def read_remote(location, filename, timeout):
+    request = Request(
+        f"{location.rstrip('/')}/{filename}?check={time.time_ns()}",
+        headers={"Cache-Control": "no-cache", "User-Agent": "MarketCapRanking-check"},
+    )
+    with urlopen(request, timeout=timeout) as response:
+        return response.read().decode()
+
+
+def is_transient_read_error(error):
+    if isinstance(error, HTTPError):
+        return error.code in {408, 429, 500, 502, 503, 504}
+    return isinstance(error, (TimeoutError, ConnectionError, URLError, IncompleteRead))
+
+
+def wait_for_index(location, publication_id, wait_seconds, attempts=None):
+    started = time.monotonic()
+    deadline = started + wait_seconds
+    observed = None
+    polls = 0
+    while True:
+        # Check once at the deadline. Otherwise the last sleep leaves a blind
+        # interval in which Pages can finish publishing.
+        final_poll = time.monotonic() >= deadline
+        polls += 1
+        try:
+            index = json.loads(read_remote(location, "index.json", 30))
+        except (OSError, IncompleteRead) as exc:
+            if not is_transient_read_error(exc) and not (
+                isinstance(exc, HTTPError) and exc.code == 404
+            ):
+                raise
+            detail = str(exc)
+        else:
+            observed = index.get("publication_id")
+            detail = f"observed={observed}"
+            if observed == publication_id:
+                print(
+                    f"Publication confirmed after {time.monotonic() - started:.1f}s: {observed}",
+                    flush=True,
+                )
+                return index
+        print(
+            f"Waiting for publication {publication_id}: {detail} "
+            f"({time.monotonic() - started:.1f}s elapsed)",
+            flush=True,
+        )
+        if final_poll or polls == attempts:
+            raise PublicationTimeout(
+                f"Publication confirmation timed out after {time.monotonic() - started:.1f}s: "
+                f"expected={publication_id}, last observed={observed}, last check={detail}"
+            )
+        time.sleep(min(15, max(0, deadline - time.monotonic())))
+
+
+def verify(
+    location: str,
+    publication_id: str | None = None,
+    wait_seconds: int = 0,
+    attempts: int | None = None,
+) -> dict:
+    if publication_id is not None and not publication_id.strip():
+        raise ValueError("Expected publication ID is empty")
+    remote = location.startswith(("http://", "https://"))
+
+    deadline = time.monotonic() + wait_seconds
+
+    hashes = {}
+
+    def read(filename):
+        expected = hashes.get(filename)
+        attempt = 0
+        while True:
+            try:
+                if remote:
+                    content = read_remote(location, filename, 30)
+                else:
+                    content = (Path(location) / filename).read_bytes().decode()
+            except (OSError, IncompleteRead) as exc:
+                missing = isinstance(exc, HTTPError) and exc.code == 404
+                if not remote or not (is_transient_read_error(exc) or missing):
+                    raise
+                if not publication_id or not wait_seconds:
+                    if missing or attempt >= 2:
+                        raise
+                    time.sleep(2**attempt)
+                    attempt += 1
+                    continue
+                if time.monotonic() >= deadline:
+                    raise
+                reason = str(exc)
+            else:
+                if not expected or hashlib.sha256(content.encode()).hexdigest() == expected:
+                    return content
+                if filename.startswith("latest-") and len(content.splitlines()) < 2:
+                    raise AssertionError(f"Empty CSV data in {filename}")
+                reason = "SHA-256 differs from the published index"
+                if not remote or not publication_id or time.monotonic() >= deadline:
+                    raise AssertionError(f"{filename}: {reason}")
+            print(f"Waiting for {filename}: {reason}", flush=True)
+            time.sleep(min(15, max(0, deadline - time.monotonic())))
+
+    if remote and publication_id and wait_seconds > 0:
+        index = wait_for_index(location, publication_id, wait_seconds, attempts)
+    else:
+        index = json.loads(read("index.json"))
+        if publication_id:
+            assert index.get("publication_id") == publication_id, "Old deployment is still served"
     assert index["schema_version"] == 2, "Unsupported schema"
-    if publication_id:
-        assert index.get("publication_id") == publication_id, "Old deployment is still served"
     dates = index["dates"]
     assert dates == sorted(set(dates)), "Duplicate or unordered dates"
     assert dates, "No ranking data was published"
@@ -34,7 +135,17 @@ def verify(location: str, publication_id: str | None = None) -> dict:
     provisional = index.get("provisional_date")
     assert provisional not in closed, "Provisional date entered closing history"
     assert provisional not in index["axis_dates"], "Provisional date entered chart history"
-    latest = json.loads(read(f"days/{dates[-1]}.json"))
+    daily_file = f"days/{dates[-1]}.json"
+    histories = [f"instruments/{item['history_file']}" for item in index["instruments"][:10]]
+    if "file_sha256" in index:
+        hashes = index["file_sha256"].copy()
+        for filename in [daily_file, "latest-prices.csv", "latest-rankings.csv", *histories]:
+            assert hashes.get(filename), f"Missing checksum for {filename}"
+    if index.get("price_dates"):
+        hashes["close-history.csv"] = index["close_history_sha256"]
+        assert hashes["close-history.csv"], "Missing closing history checksum"
+    latest = json.loads(read(daily_file))
+    assert latest["date"] == dates[-1], "Daily ranking date differs from index"
     rows = latest["rows"]
     assert rows, "Ranking table is empty"
     assert latest.get("is_final_close", True) == (provisional is None)
@@ -63,14 +174,30 @@ def verify(location: str, publication_id: str | None = None) -> dict:
             seen_tickers.add(price["ticker"])
             if provisional:
                 assert price.get("quote_date", "") <= provisional, "Future quote date"
-    for company in index["instruments"][:10]:
-        history = json.loads(read(f"instruments/{company['history_file']}"))
+    for filename in histories:
+        history = json.loads(read(filename))
         assert set(history) <= set(closed), "Non-closing point found in company history"
     rankings = list(csv.DictReader(io.StringIO(read("latest-rankings.csv"))))
     prices = list(csv.DictReader(io.StringIO(read("latest-prices.csv"))))
     assert len(rankings) == len(rows), "CSV company count differs from the table"
     assert {p["ticker"] for p in prices} == seen_tickers, "CSV ticker coverage differs"
-    assert [r["ticker"] for r in rankings] == [r["ticker"] for r in rows]
+    assert len(prices) == len(rows), "Duplicate CSV price ticker"
+    by_ticker = {price["ticker"]: price for price in prices}
+    for ranking, row in zip(rankings, rows, strict=True):
+        ticker = row["ticker"]
+        price = by_ticker[ticker]
+        assert ranking["ticker"] == ticker, f"CSV ranking order mismatch for {ticker}"
+        assert ranking["trade_date"] == price["trade_date"] == dates[-1], f"CSV date for {ticker}"
+        assert int(ranking["rank"]) == row["rank"], f"CSV rank for {ticker}"
+        assert float(ranking["market_cap_usd"]) == row["market_cap_usd"], f"CSV cap for {ticker}"
+        assert Decimal(ranking["shares_outstanding"]) == Decimal(str(row["shares_outstanding"])), (
+            f"CSV share count for {ticker}"
+        )
+        value = price["price" if provisional else "close"]
+        assert float(value) == row["prices"][0]["close"], f"CSV price for {ticker}"
+        if provisional:
+            assert price["quote_date"] == row["prices"][0]["quote_date"]
+            assert price["captured_at"] == ranking["captured_at"] == index["provisional_at"]
     if provisional:
         assert all(r["is_final_close"] == "False" for r in rankings + prices)
         assert "price" in prices[0] and "close" not in prices[0], "Misleading provisional CSV"
@@ -78,9 +205,6 @@ def verify(location: str, publication_id: str | None = None) -> dict:
     closing_rows = 0
     if price_dates:
         content = read("close-history.csv")
-        assert hashlib.sha256(content.encode()).hexdigest() == index["close_history_sha256"], (
-            "Closing-price CSV differs from this publication"
-        )
         assert price_dates == sorted(set(price_dates)), "Duplicate or unordered price dates"
         seen = set()
         for row in csv.DictReader(io.StringIO(content)):
@@ -104,18 +228,39 @@ def verify(location: str, publication_id: str | None = None) -> dict:
     }
 
 
+def write_live_status(status):
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a") as stream:
+            print(f"live_status={status}", file=stream)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("location", help="Export directory or URL ending in /data")
     parser.add_argument("--publication-id")
-    parser.add_argument("--attempts", type=int, default=1)
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--wait-seconds", type=int)
+    timing.add_argument("--attempts", type=int, help="Legacy publication polling count")
     args = parser.parse_args()
-    for attempt in range(args.attempts):
-        try:
-            print(json.dumps(verify(args.location, args.publication_id)))
-            break
-        except Exception as exc:
-            if attempt + 1 == args.attempts:
-                raise
-            print(f"Publication check {attempt + 1} pending: {exc}", flush=True)
-            time.sleep(15)
+    if args.attempts is not None and args.attempts < 1:
+        parser.error("--attempts must be positive")
+    wait = args.wait_seconds or 0
+    if args.attempts:
+        wait = 30 * args.attempts + 15 * (args.attempts - 1)
+    if wait < 0:
+        parser.error("--wait-seconds must be nonnegative")
+    try:
+        result = verify(args.location, args.publication_id, wait, args.attempts)
+    except PublicationTimeout as exc:
+        write_live_status("publication confirmation timed out")
+        raise SystemExit(str(exc)) from None
+    except (AssertionError, ValueError, KeyError, TypeError, InvalidOperation):
+        if args.publication_id:
+            write_live_status("data validation failed")
+        raise
+    print(json.dumps(result))
+    if args.publication_id and (output := os.environ.get("GITHUB_OUTPUT")):
+        with open(output, "a") as stream:
+            print("live_status=verified", file=stream)
+            print(f"publication_id={result['publication_id']}", file=stream)
+            print(f"ranking_date={result['latest_date']}", file=stream)

@@ -39,6 +39,7 @@ jobs:
     permissions:
       contents: write
     outputs:
+      target_dates: ${{ steps.summary.outputs.target_dates }}
       collection_outcome: ${{ steps.collect.outcome }}
       publication_id: ${{ steps.verify.outputs.publication_id }}
       ranking_date: ${{ steps.verify.outputs.ranking_date }}
@@ -83,19 +84,34 @@ jobs:
         if: always() && steps.prepare.outcome == 'success'
         run: python scripts/data_branch.py persist
       - name: Write run summary
+        id: summary
+        env:
+          FROM_DATE: ${{ inputs.from_date }}
+          TO_DATE: ${{ inputs.to_date }}
         if: always() && steps.prepare.outcome == 'success'
         run: |
           python - <<'PY'
           import json, os
           from pathlib import Path
+          from datetime import date
           started = (Path(os.environ['RUNNER_TEMP']) / 'collection-start').stat().st_mtime_ns
           root = Path('.marketcap-data/ticker-v2')
+          target = None
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               for filename in ('close-status.json', 'status.json'):
                   path = root / filename
                   if not path.exists() or path.stat().st_mtime_ns < started:
                       continue
                   status = json.loads(path.read_text())
+                  if filename == 'close-status.json':
+                      start, end = status['start_date'], status['end_date']
+                      target = end if start == end else f'{start} through {end}'
+                  elif provisional := status.get('provisional_trade_date'):
+                      target = f'{provisional} (provisional)'
+                  elif not target and (expected := status.get('expected_trade_date')):
+                      end = str(date.fromisoformat(os.environ['TO_DATE'] or expected))
+                      start = str(date.fromisoformat(os.environ['FROM_DATE'] or end))
+                      target = end if start == end else f'{start} through {end}'
                   summary.write(f'## {filename}\n\n')
                   for key in ('state', 'expected_trade_date', 'start_date', 'end_date',
                               'updated_dates', 'unrecoverable_dates', 'error'):
@@ -111,6 +127,9 @@ jobs:
                       summary.write(f"- {path.stem} {name} ({outcome}): {n}/{total} ({n/total:.2%}), "
                                     f"minimum {check['minimum']:.2%}, "
                                     f"shortfall {check['shortfall']}\n")
+          if target:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  print(f'target_dates={target}', file=output)
           PY
       - name: Export last validated data and current status
         run: marketcap export --data-dir .marketcap-data/ticker-v2
@@ -137,6 +156,11 @@ jobs:
           path: web/dist
 
   deploy:
+    outputs:
+      deployment: ${{ steps.deployment.outcome }}
+      live_status: ${{ steps.live.outputs.live_status || steps.live.outcome }}
+      live_date: ${{ steps.live.outputs.ranking_date }}
+      live_id: ${{ steps.live.outputs.publication_id }}
     needs: collect
     runs-on: ubuntu-latest
     permissions:
@@ -153,10 +177,11 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
       - name: Verify live Pages data matches this run
+        id: live
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
           PUBLICATION_ID: ${{ needs.collect.outputs.publication_id }}
-        run: python scripts/verify_site.py "${PAGE_URL%/}/data" --publication-id "$PUBLICATION_ID" --attempts 8
+        run: python scripts/verify_site.py "${PAGE_URL%/}/data" --publication-id "$PUBLICATION_ID" --wait-seconds 900
 
   result:
     if: always() && needs.collect.result != 'skipped'
@@ -167,14 +192,29 @@ jobs:
         env:
           COLLECT_JOB: ${{ needs.collect.result }}
           COLLECT_STEP: ${{ needs.collect.outputs.collection_outcome }}
-          RANKING_DATE: ${{ needs.collect.outputs.ranking_date }}
+          TARGET_DATES: ${{ needs.collect.outputs.target_dates }}
+          EXPECTED_ID: ${{ needs.collect.outputs.publication_id }}
+          ARTIFACT_DATE: ${{ needs.collect.outputs.ranking_date }}
+          DEPLOY_STEP: ${{ needs.deploy.outputs.deployment }}
+          LIVE_STATUS: ${{ needs.deploy.outputs.live_status }}
+          LIVE_ID: ${{ needs.deploy.outputs.live_id }}
+          LIVE_DATE: ${{ needs.deploy.outputs.live_date }}
           DEPLOY_JOB: ${{ needs.deploy.result }}
         run: |
-          echo "- Ranking collection: $COLLECT_STEP" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Pages deployment and live verification: $DEPLOY_JOB" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$DEPLOY_JOB" == success ]]; then
-            echo "- Published ranking date: $RANKING_DATE" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            echo "- Ranking collection: ${COLLECT_STEP:-skipped} (target: ${TARGET_DATES:-unknown})"
+            echo "- Latest validated ranking in artifact: ${ARTIFACT_DATE:-unavailable}"
+            echo "- Pages deployment: ${DEPLOY_STEP:-skipped}"
+            echo "- Live verification: ${LIVE_STATUS:-skipped}"
+            echo "- Expected publication ID: ${EXPECTED_ID:-unavailable}"
+            if [[ "$LIVE_STATUS" == verified ]]; then
+              echo "- Verified public ranking date: $LIVE_DATE"
+              echo "- Verified public publication ID: $LIVE_ID"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
           test "$COLLECT_JOB" = success
           test "$COLLECT_STEP" = success
           test "$DEPLOY_JOB" = success
+          test "$LIVE_STATUS" = verified
+          test -n "$EXPECTED_ID"
+          test "$LIVE_ID" = "$EXPECTED_ID"

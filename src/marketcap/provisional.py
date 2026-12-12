@@ -30,7 +30,12 @@ def collect_provisional(provider: YahooProvider, now: datetime | None = None) ->
             raise DataError("Another collector is writing to this data directory") from None
         status_path = root / "status.json"
         status = json.loads(status_path.read_text()) if status_path.exists() else {}
-        status.update(attempted_at=now.isoformat(), error=None, updated_dates=[])
+        status.update(
+            attempted_at=now.isoformat(),
+            provisional_trade_date=str(now.astimezone(NEW_YORK).date()),
+            error=None,
+            updated_dates=[],
+        )
         try:
             if not regular_session_open(now):
                 raise DataError("Provisional collection requires an open regular session")

@@ -150,47 +150,6 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
         "BATS": "Cboe BZX",
     }
     scope = " · ".join(exchange_names[e] for e in exchanges)
-    atomic_json(
-        destination / "index.json",
-        {
-            "schema_version": 2,
-            "publication_id": hashlib.sha256(
-                json.dumps(
-                    {
-                        "status": status,
-                        "latest": latest,
-                        "closing_prices": close_summary,
-                        "close_history_sha256": close_history_hash,
-                    },
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest(),
-            "dates": [str(d) for d in dates],
-            "closed_dates": [str(d) for d in closed_dates],
-            "price_dates": price_dates,
-            "close_history_file": "close-history.csv" if price_dates else None,
-            "close_history_sha256": close_history_hash,
-            "close_status": close_summary,
-            "provisional_date": provisional["trade_date"] if provisional else None,
-            "provisional_at": provisional["collected_at"] if provisional else None,
-            "axis_dates": [str(d) for d in axis_dates],
-            "status": status,
-            "is_demo": latest["is_demo"] if latest else False,
-            "source": latest["source"] if latest else "yahoo" if price_dates else None,
-            "coverage": latest.get("coverage") if latest else None,
-            "method": (
-                "장중·잠정 티커별 가격 × 해당 티커 발행수 (종가 이력에서 제외)"
-                if provisional
-                else "티커별 본장 종가 × 해당 티커 발행수 (보통주·ADR·ETF, 티커 병합 없음)"
-                if latest and latest["source"] == "yahoo"
-                else "가상 데이터의 티커별 시가총액"
-                if latest and latest["is_demo"]
-                else "확인된 종가 이력 (시가총액·순위 원본 미확인)"
-            ),
-            "scope": f"{scope} / Yahoo·Nasdaq 명부에서 확인되는 USD 보통주·ADR·ETF",
-            "instruments": list(instrument_index.values()),
-        },
-    )
     if provisional:
         for filename, source, columns in (
             (
@@ -235,3 +194,56 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
                 pointer_dir / "revisions" / pointer["revision"] / filename,
                 destination / f"latest-{filename}",
             )
+
+    # Bind the files checked by the live verifier to this exact export, including
+    # multiple revisions of the same trading day.
+    files = []
+    if latest:
+        files = [f"days/{dates[-1]}.json", "latest-prices.csv", "latest-rankings.csv"]
+        files.extend(
+            f"instruments/{item['history_file']}" for item in list(instrument_index.values())[:10]
+        )
+    hashes = {name: hashlib.sha256((destination / name).read_bytes()).hexdigest() for name in files}
+    atomic_json(
+        destination / "index.json",
+        {
+            "schema_version": 2,
+            "file_sha256": hashes,
+            "publication_id": hashlib.sha256(
+                json.dumps(
+                    {
+                        "status": status,
+                        "file_sha256": hashes,
+                        "latest": latest,
+                        "closing_prices": close_summary,
+                        "close_history_sha256": close_history_hash,
+                    },
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest(),
+            "dates": [str(d) for d in dates],
+            "closed_dates": [str(d) for d in closed_dates],
+            "price_dates": price_dates,
+            "close_history_file": "close-history.csv" if price_dates else None,
+            "close_history_sha256": close_history_hash,
+            "close_status": close_summary,
+            "provisional_date": provisional["trade_date"] if provisional else None,
+            "provisional_at": provisional["collected_at"] if provisional else None,
+            "axis_dates": [str(d) for d in axis_dates],
+            "status": status,
+            "is_demo": latest["is_demo"] if latest else False,
+            "source": latest["source"] if latest else "yahoo" if price_dates else None,
+            "coverage": latest.get("coverage") if latest else None,
+            "method": (
+                "장중·잠정 티커별 가격 × 해당 티커 발행수 (종가 이력에서 제외)"
+                if provisional
+                else "티커별 본장 종가 × 해당 티커 발행수 (보통주·ADR·ETF, 티커 병합 없음)"
+                if latest and latest["source"] == "yahoo"
+                else "가상 데이터의 티커별 시가총액"
+                if latest and latest["is_demo"]
+                else "확인된 종가 이력 (시가총액·순위 원본 미확인)"
+            ),
+            "scope": f"{scope} / Yahoo·Nasdaq 명부에서 확인되는 USD 보통주·ADR·ETF",
+            "instruments": list(instrument_index.values()),
+        },
+    )
