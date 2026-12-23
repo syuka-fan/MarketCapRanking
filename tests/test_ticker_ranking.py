@@ -145,8 +145,15 @@ def test_etf_retry_keeps_already_validated_stock_pages(tmp_path, settings, monke
         ]
     )
 
-    def screen(offset, *, etf=False):
+    def screen(offset, size=250, *, etf=False, exchange=None):
         calls.append((etf, offset))
+        if size == 1:
+            return {"total": 2, "quotes": [quote("ETF")]}
+        if exchange:
+            rows = (
+                [quote(t, exchange=exchange) for t in ["ETF", "NEXT"]] if exchange == "NYQ" else []
+            )
+            return {"total": len(rows), "quotes": rows}
         return next(etf_pages) if etf else {"total": 1, "quotes": [quote("ALPHA")]}
 
     monkeypatch.setattr(provider, "screen", screen)
@@ -154,4 +161,4 @@ def test_etf_retry_keeps_already_validated_stock_pages(tmp_path, settings, monke
     monkeypatch.setattr("marketcap.providers.yahoo.fetch_supplements", lambda *args: {})
     monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
     assert len(provider.fetch_universe()["quotes"]) == 3
-    assert calls == [(False, 0), (True, 0), (True, 1), (True, 0)]
+    assert [c for c in calls if not c[0]] == [(False, 0)]

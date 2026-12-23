@@ -333,23 +333,59 @@ def test_duplicate_stops_page_scan_and_retries_only_affected_screener(
     tmp_path, settings, monkeypatch, recovers
 ):
     provider = YahooProvider(replace(settings, max_retries=1), tmp_path)
-    offsets = []
+    calls = []
 
-    def screen(offset, *, etf):
+    def screen(offset, size=250, *, etf, exchange=None):
         assert etf
-        offsets.append(offset)
-        if recovers and len(offsets) == 3:
-            return {"total": 1, "quotes": [quote("ETF")]}
-        return {"total": 8, "quotes": [quote("DUP")]}
+        calls.append((exchange, offset))
+        if size == 1:
+            return {"total": 3, "quotes": [quote("ONE")]}
+        if exchange is None:
+            return {"total": 3, "quotes": [quote("DUP")]}
+        if exchange == "NMS":
+            return {"total": 1, "quotes": [quote("ONE", exchange=exchange)]}
+        if exchange == "NYQ":
+            ticker = "THREE" if recovers and offset and calls.count((exchange, 0)) == 2 else "TWO"
+            return {"total": 2, "quotes": [quote(ticker, exchange=exchange)]}
+        return {"total": 0, "quotes": []}
 
     monkeypatch.setattr(provider, "screen", screen)
     monkeypatch.setattr(provider, "_text", lambda url: "directory")
     monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
     if recovers:
         result = provider._stable_universe(require_closed=True, etf=True)
-        assert [row["symbol"] for row in result["quotes"]] == ["ETF"]
-        assert offsets == [0, 1, 0]
+        assert [row["symbol"] for row in result["quotes"]] == ["ONE", "TWO", "THREE"]
+        assert result["exchange_totals"]["NYQ"] == 2
     else:
-        with pytest.raises(DataError, match="Duplicate Yahoo ETF ticker DUP at page offset 1"):
+        with pytest.raises(DataError, match="Duplicate Yahoo ETF ticker TWO"):
             provider._stable_universe(require_closed=True, etf=True)
-        assert offsets == [0, 1, 0, 1]
+    assert calls.count(("NMS", 0)) == 1
+    assert calls.count(("NYQ", 0)) == 2
+
+
+@pytest.mark.parametrize("invalid", ["global_count", "exchange", "cross_duplicate"])
+def test_rejects_inconsistent_equity_exchange_partitions(tmp_path, settings, monkeypatch, invalid):
+    provider = YahooProvider(replace(settings, max_retries=1), tmp_path)
+
+    def screen(offset, size=250, *, exchange=None, etf=False):
+        assert not etf
+        if size == 1:
+            return {"total": 3, "quotes": [quote()]}
+        if exchange is None:
+            return {"total": 2, "quotes": [quote()]}
+        if exchange in {"NMS", "NYQ"}:
+            ticker = "DUP" if invalid == "cross_duplicate" else exchange
+            reported = "NYQ" if invalid == "exchange" else exchange
+            return {"total": 1, "quotes": [quote(ticker, exchange=reported)]}
+        return {"total": 0, "quotes": []}
+
+    monkeypatch.setattr(provider, "screen", screen)
+    with pytest.raises(
+        DataError,
+        match={
+            "global_count": "do not match",
+            "exchange": "unexpected exchange",
+            "cross_duplicate": "across completed exchanges",
+        }[invalid],
+    ):
+        provider._stable_universe(require_closed=True)

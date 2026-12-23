@@ -433,6 +433,7 @@ def test_partial_session_retries_only_unverified_and_holds_until_recovery(
         return payload
 
     monkeypatch.setattr(YahooDailyBatch, "fetch", fetch)
+    monkeypatch.setattr(YahooDailyBatch, "fetch_day", lambda self, t, day: {"result": []})
     for expected in ["held", "ok"]:
         provider = YahooProvider(settings, tmp_path)
         collect_market_closes(provider, now=now, bundle=data)
@@ -447,10 +448,228 @@ def test_partial_session_retries_only_unverified_and_holds_until_recovery(
             assert Store(tmp_path).dates() == [yesterday]
             assert status["continuity"]["missing"] == {"ALPHA": "late_quote"}
             coverage = json.loads((tmp_path / "coverage/2026-09-30.json").read_text())
-            assert coverage["history_errors"]["ALPHA"] == "No completed-session prices returned"
+            assert coverage["history_errors"]["ALPHA"] == "Target date has null close"
             export_site(tmp_path, tmp_path / "site")
             index = json.loads((tmp_path / "site/index.json").read_text())
             assert index["dates"][-1] == str(yesterday)
             assert index["status"]["held_date"] == "2026-09-30"
     assert calls[1:] == [["ALPHA"]]
     assert len(Store(tmp_path).load(date(2026, 9, 30))["rankings"]) == 3
+
+
+def test_daily_history_diagnostics_follow_each_ticker_and_date():
+    from marketcap.daily_history import ABSENT_DAY, BAD_METADATA, NO_HISTORY, NULL_CLOSE
+
+    days = [date(2026, 9, d) for d in (28, 29, 30)]
+    payload = history(["ALPHA", "BETA"], days[:2])
+    payload["result"][0]["response"][0]["indicators"]["quote"][0]["close"][1] = None
+    payload["result"][1]["response"][0]["meta"] = None
+    issues = {}
+    prices, errors = normalize_batch(payload, ["ALPHA", "BETA", "ALPHB"], days, issues)
+    assert prices == {"ALPHA": {str(days[0]): "10"}}
+    assert errors == {"BETA": BAD_METADATA, "ALPHB": NO_HISTORY}
+    assert issues[str(days[1])]["ALPHA"] == NULL_CLOSE
+    assert issues[str(days[2])]["ALPHA"] == ABSENT_DAY
+    assert issues[str(days[0])] == errors
+
+
+@pytest.mark.parametrize("wrong_type", [False, True])
+def test_dated_chart_prioritizes_previous_rank_and_respects_budget(
+    tmp_path, settings, now, monkeypatch, wrong_type
+):
+    from types import SimpleNamespace
+
+    from marketcap.daily_history import BAD_METADATA
+
+    data = bundle()
+    for q in data["quotes"]:
+        q["regularMarketTime"] += 85
+    provider = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(Store, "dates", lambda self: [date(2026, 9, 29)])
+    monkeypatch.setattr(
+        Store,
+        "load",
+        lambda *args: {"rankings": [{"ticker": "BETA", "rank": 1}, {"ticker": "ALPHA", "rank": 2}]},
+    )
+    monkeypatch.setattr(YahooDailyBatch, "fetch", lambda *args: {"result": []})
+    provider.budget.limit = 1
+    provider.budget.network_retries = 0
+    calls = []
+
+    def get(url, params):
+        provider.budget.acquire()
+        calls.append(url.split("/")[-1])
+        assert params == {
+            "period1": 1790740800,
+            "period2": 1790827200,
+            "includePrePost": "false",
+            "interval": "1d",
+        }
+        rows = history(["BETA"], [date(2026, 9, 30)], close=123)["result"][0]["response"]
+        rows[0]["indicators"]["adjclose"] = [{"adjclose": [98]}]
+        if wrong_type:
+            rows[0]["meta"]["instrumentType"] = "ETF"
+        return SimpleNamespace(status_code=200, json=lambda: {"chart": {"result": rows}})
+
+    monkeypatch.setattr(provider.session, "get", get)
+    report = collect_market_closes(provider, now=now, bundle=data)
+    assert calls == ["BETA"]
+    assert report["dated_chart"] == {"BETA": BAD_METADATA if wrong_type else "recovered"}
+    assert report["api_requests"] == 1
+    prices = json.loads((tmp_path / "closing-prices/2026-09-30.json").read_text())["prices"]
+    assert [row["close"] for row in prices] == ([] if wrong_type else ["123"])
+
+
+def test_batch_rejects_etf_bar_for_common_stock(tmp_path, settings, now, monkeypatch):
+    from marketcap.daily_history import BAD_METADATA
+
+    data = bundle()
+    for row in data["quotes"]:
+        row["regularMarketTime"] += 85
+
+    def wrong_type(self, tickers, start, end):
+        bars = history(tickers, [end], 777)
+        for item in bars["result"]:
+            item["response"][0]["meta"]["instrumentType"] = "ETF"
+        return bars
+
+    monkeypatch.setattr(YahooDailyBatch, "fetch", wrong_type)
+    report = collect_market_closes(YahooProvider(settings, tmp_path), now=now, bundle=data)
+    assert report["counts_by_date"] == {"2026-09-30": 0}
+    assert list(report["failed_tickers"].values()) == [BAD_METADATA] * 3
+
+
+def test_retry_after_chart_http_failure_advances_and_reuses_prices(
+    tmp_path, settings, now, monkeypatch
+):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("marketcap.market_closes.datetime", Clock)
+    data = bundle()
+    for row in data["quotes"]:
+        row["regularMarketTime"] += 85
+    monkeypatch.setattr(Store, "dates", lambda self: [date(2026, 9, 29)])
+    monkeypatch.setattr(
+        Store,
+        "load",
+        lambda *args: {"rankings": [{"ticker": "BETA", "rank": 1}, {"ticker": "ALPHA", "rank": 2}]},
+    )
+    batches = []
+
+    def fetch(self, tickers, start, end):
+        batches.append(tickers)
+        return history([t for t in tickers if t == "ALPHB"], [end])
+
+    monkeypatch.setattr(YahooDailyBatch, "fetch", fetch)
+    calls = []
+
+    def chart(self, ticker, day):
+        self.provider.budget.acquire()
+        calls.append(ticker)
+        if ticker == "BETA":
+            raise DataError("Yahoo dated chart returned HTTP 503")
+        return {"result": history([ticker], [day])["result"][0]["response"]}
+
+    monkeypatch.setattr(YahooDailyBatch, "fetch_day", chart)
+    for attempt in range(3):
+        provider = YahooProvider(settings, tmp_path)
+        provider.budget.limit = 1
+        provider.budget.network_retries = 0
+        if attempt == 1:
+            report = collect_market_closes(provider, now=now, bundle=data)
+            assert report["dated_chart"] == {"ALPHA": "recovered"}
+        else:
+            with pytest.raises(DataError, match="503"):
+                collect_market_closes(provider, now=now, bundle=data)
+            report = json.loads((tmp_path / "close-status.json").read_text())
+            assert report["dated_chart"]["BETA"].endswith("503")
+    assert calls == ["BETA", "ALPHA", "BETA"]
+    assert batches[1:] == [["BETA", "ALPHA"], ["BETA"]]
+    assert report["dated_chart"]["ALPHA"] == "reused"
+    assert report["chart_repeat_attempts"] == 1
+
+
+def test_legacy_retry_requires_matching_raw_evidence(tmp_path, now):
+    from marketcap.market_closes import PRICE_BASIS, reuse_verified_prices
+
+    day = date(2026, 9, 30)
+    tickers = ["VALID", "WRONG", "MISSING"]
+    bars = history(tickers[:2], [day], 777)
+    bars["result"][1]["response"][0]["meta"]["instrumentType"] = "ETF"
+    (tmp_path / ("a" * 24 + ".json")).write_text(
+        json.dumps({"fetched_at": now.isoformat(), "tickers": tickers[:2], "payload": bars})
+    )
+    path = tmp_path / "verified-for-retry.json"
+    path.write_text(
+        json.dumps(
+            {
+                "verified_at": now.isoformat(),
+                "trade_date": str(day),
+                "universe_captured_at": now.isoformat(),
+                "prices": [
+                    dict(
+                        ticker=t,
+                        close="777",
+                        currency="USD",
+                        source="yahoo",
+                        trade_date=str(day),
+                        price_basis=PRICE_BASIS,
+                    )
+                    for t in tickers
+                ],
+            }
+        )
+    )
+    prices = {}
+    reuse_verified_prices(path, day, now, dict.fromkeys(tickers, "EQUITY"), prices, {})
+    assert list(prices) == ["VALID"]
+    assert prices["VALID"]["instrument_type"] == "EQUITY"
+
+
+def test_cli_reports_both_below_minimum_coverage_and_hold(tmp_path, settings, now, monkeypatch):
+    import sys
+    from dataclasses import asdict
+
+    from marketcap import cli
+
+    previous = date(2026, 9, 29)
+    prior = bundle()
+    prior.update(trade_date=str(previous), captured_at="2026-09-29T23:00:00+00:00")
+    for row in prior["quotes"]:
+        row["regularMarketTime"] -= 86400
+    (tmp_path / "bundles").mkdir()
+    (tmp_path / "bundles" / f"{previous}.json").write_text(json.dumps(prior))
+    run(
+        YahooProvider(settings, tmp_path), settings, tmp_path, now=now, start=previous, end=previous
+    )
+    day = "2026-09-30"
+    candidate = bundle()
+    candidate["quotes"] = candidate["quotes"][:1]
+    (tmp_path / "bundles" / f"{day}.json").write_text(json.dumps(candidate))
+    cfg = tmp_path / "settings.json"
+    cfg.write_text(json.dumps(asdict(settings)))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "marketcap",
+            "collect",
+            "--from",
+            day,
+            "--to",
+            day,
+            "--refresh",
+            "--data-dir",
+            str(tmp_path),
+            "--settings",
+            str(cfg),
+        ],
+    )
+    assert cli.main() == 1
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["state"] == "held"
+    assert status["collection_failures"][day] == {"quoted": 2, "validated closes": 2}
+    assert Store(tmp_path).dates() == [previous]

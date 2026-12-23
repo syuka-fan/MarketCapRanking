@@ -26,6 +26,7 @@ from yfinance.config import YfConfig
 
 from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
 from marketcap.continuity import RankingHeld, check_candidate
+from marketcap.daily_history import archived_batch_issues
 from marketcap.models import DataError, Settings, positive
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
 from marketcap.storage import Store, atomic_json
@@ -60,6 +61,10 @@ def ticker_capitalization(quote: dict) -> dict:
 
 class UniverseChanged(DataError):
     """The listing set moved while a paginated batch was being read."""
+
+
+class DuplicateTicker(UniverseChanged):
+    """Overlapping pages require a smaller discovery query."""
 
 
 class RequestBudget:
@@ -457,13 +462,17 @@ class YahooProvider:
             raise DataError("Nasdaq public listing directory is unavailable") from None
         return response.text
 
-    def screen(self, offset: int, size: int = 250, *, etf: bool = False) -> dict:
+    def screen(
+        self, offset: int, size: int = 250, *, etf: bool = False, exchange: str | None = None
+    ) -> dict:
         query_type = yf.ETFQuery if etf else yf.EquityQuery
         query = query_type(
             "and",
             [
                 query_type("eq", ["region", "us"]),
-                query_type(
+                query_type("eq", ["exchange", exchange])
+                if exchange
+                else query_type(
                     "is-in",
                     [
                         "exchange",
@@ -514,6 +523,8 @@ class YahooProvider:
             # Cross-screener overlap is expected; prefer the ETF quote for ETFs.
             combined = {q["symbol"]: q for q in equities["quotes"]}
             combined.update({q["symbol"]: q for q in etfs["quotes"]})
+            if "exchange_totals" in etfs:
+                equities["etf_exchange_totals"] = etfs["exchange_totals"]
             equities.update(
                 quotes=list(combined.values()),
                 etf_reported_total=etfs["reported_total"],
@@ -529,39 +540,89 @@ class YahooProvider:
         return equities
 
     def _stable_universe(self, *, require_closed: bool, etf: bool = False) -> dict:
+        try:
+            result = self._retry_pages(require_closed, etf)
+        except DuplicateTicker:
+            if not self.settings.max_retries or self.budget.stop_reason:
+                raise
+            print("Overlapping screener pages; collecting each exchange separately", flush=True)
+            quotes, seen, totals = [], set(), {}
+            for exchange, mic in EXCHANGES.items():
+                if mic not in self.settings.exchanges:
+                    continue
+                part = self._retry_pages(require_closed, etf, exchange)
+                symbols = {q["symbol"] for q in part["quotes"]}
+                if seen & symbols:
+                    raise DataError("Duplicate Yahoo ticker across completed exchanges") from None
+                seen.update(symbols)
+                quotes.extend(part["quotes"])
+                totals[exchange] = part["reported_total"]
+            total = self.screen(0, size=1, etf=etf).get("total")
+            if type(total) is not int or not quotes or len(quotes) != total:
+                raise DataError(
+                    "Exchange partitions do not match the complete Yahoo universe"
+                ) from None
+            result = {
+                "quotes": quotes,
+                "reported_total": total,
+                "reported_totals": [total],
+                "exchange_totals": totals,
+            }
+        result.update(
+            nasdaqlisted=self._text("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"),
+            otherlisted=self._text("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"),
+            captured_at=datetime.now(UTC).isoformat(),
+            http_requests=self.requests_made,
+        )
+        return result
+
+    def _retry_pages(self, require_closed, etf, exchange=None):
         for attempt in range(self.settings.max_retries + 1):
             try:
-                return self._fetch_universe(require_closed=require_closed, etf=etf)
+                return self._fetch_pages(require_closed, etf, exchange)
             except UniverseChanged as exc:
-                if attempt == self.settings.max_retries or self.budget.stop_reason:
+                if (
+                    (exchange is None and isinstance(exc, DuplicateTicker))
+                    or attempt == self.settings.max_retries
+                    or self.budget.stop_reason
+                ):
                     raise
-                print(f"{exc}; restarting the affected screener", flush=True)
+                print(f"{exc}; restarting {exchange or 'the affected screener'}", flush=True)
                 time.sleep(3 * (attempt + 1))
         raise DataError("No complete Yahoo universe received")
 
-    def _fetch_universe(self, *, require_closed: bool = False, etf: bool = False) -> dict:
-        """Read every page, independent of any hand-picked history-download symbols.
-
-        Use ticker ordering during pagination to prevent live market-cap changes
-        from moving a security between pages. Rank the completed result by cap.
-        """
+    def _fetch_pages(self, require_closed, etf, exchange):
         quotes = []
         seen = set()
         screener = "ETF" if etf else "equity"
         expected = None
         reported_totals = []
         while expected is None or len(quotes) < expected:
-            response = self.screen(len(quotes), etf=True) if etf else self.screen(len(quotes))
+            options = {"etf": True} if etf else {}
+            if exchange:
+                options["exchange"] = exchange
+            response = self.screen(len(quotes), **options)
             total = response.get("total")
-            if not isinstance(total, int) or total <= 0:
+            if (
+                exchange
+                and expected is None
+                and type(total) is int
+                and total == 0
+                and response.get("quotes") == []
+            ):
+                return {"quotes": [], "reported_total": 0, "reported_totals": [0]}
+            if type(total) is not int or total <= 0:
                 raise DataError("Yahoo did not report the universe size")
             reported_totals.append(total)
             if expected is not None and total != expected:
                 # Intraday totals can vary between Yahoo responses. Continue to the
                 # current final page; exact final size, unique tickers and directory
                 # coverage are still required. Closing captures remain strict.
-                if require_closed or max(reported_totals) - min(reported_totals) > max(
-                    2, int(reported_totals[0] * 0.01)
+                if (
+                    exchange
+                    or require_closed
+                    or max(reported_totals) - min(reported_totals)
+                    > max(2, int(reported_totals[0] * 0.01))
                 ):
                     raise UniverseChanged("Yahoo universe changed during pagination")
                 print(f"Yahoo provisional universe total: {expected} -> {total}", flush=True)
@@ -579,8 +640,10 @@ class YahooProvider:
                 symbol = row.get("symbol")
                 if not isinstance(symbol, str) or not symbol.strip():
                     raise DataError(f"Missing Yahoo {screener} ticker at offset {len(quotes)}")
+                if exchange and row.get("exchange") != exchange:
+                    raise DataError(f"{symbol}: unexpected exchange in {exchange} partition")
                 if symbol in seen:
-                    raise UniverseChanged(
+                    raise DuplicateTicker(
                         f"Duplicate Yahoo {screener} ticker {symbol} at page offset {len(quotes)}"
                     )
                 seen.add(symbol)
@@ -588,17 +651,7 @@ class YahooProvider:
             print(f"Yahoo universe: {len(quotes)}/{expected} tickers", flush=True)
         if len(quotes) != expected:
             raise UniverseChanged(f"Yahoo {screener} returned {len(quotes)}/{expected} rows")
-        nasdaq = self._text("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt")
-        other = self._text("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt")
-        return {
-            "captured_at": datetime.now(UTC).isoformat(),
-            "reported_total": expected,
-            "reported_totals": reported_totals,
-            "http_requests": self.requests_made,
-            "quotes": quotes,
-            "nasdaqlisted": nasdaq,
-            "otherlisted": other,
-        }
+        return {"reported_total": expected, "reported_totals": reported_totals, "quotes": quotes}
 
     def _load(self, day: str):
         if self.current_day == day:
@@ -690,6 +743,26 @@ class YahooProvider:
                 "shortfall": max(0, required - count),
             }
         self.coverage["checks"] = checks
+        if evidence:
+            issues = evidence.get("batch_issues")
+            if issues is None:
+                issues = archived_batch_issues(self.root, day, evidence)
+            diagnostics = {}
+            for ticker, reason in issues.items():
+                if ticker not in selected:
+                    quote_reason = "No screener quote"
+                else:
+                    try:
+                        validate_closed_quote(selected[ticker], date.fromisoformat(day), captured)
+                        quote_reason = "validated"
+                    except DataError as exc:
+                        quote_reason = str(exc)
+                diagnostics[ticker] = {
+                    "regular_quote": quote_reason,
+                    "batch": reason,
+                    "dated_chart": evidence.get("dated_chart", {}).get(ticker),
+                }
+            self.coverage["history_by_ticker"] = diagnostics
         close_status = self.root / "close-status.json"
         if close_status.exists():
             report = json.loads(close_status.read_text())

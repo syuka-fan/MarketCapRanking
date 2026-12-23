@@ -40,6 +40,7 @@ jobs:
       contents: write
     outputs:
       target_dates: ${{ steps.summary.outputs.target_dates }}
+      ranking_state: ${{ steps.summary.outputs.ranking_state }}
       collection_outcome: ${{ steps.collect.outcome }}
       publication_id: ${{ steps.verify.outputs.publication_id }}
       ranking_date: ${{ steps.verify.outputs.ranking_date }}
@@ -79,7 +80,21 @@ jobs:
           if [[ -n "$TO_DATE" ]]; then args+=(--to "$TO_DATE"); fi
           if [[ "$REFRESH" == 'true' ]]; then args+=(--refresh); fi
           if [[ "$RESUME_BACKFILL" == 'true' ]]; then args+=(--resume); fi
-          python download.py "${args[@]}"
+          rc=0
+          python download.py "${args[@]}" || rc=$?
+          case "$rc" in
+            0) decision=$(python -c 'import json; print(json.load(open(".marketcap-data/ticker-v2/status.json"))["state"])')
+               case "$decision" in
+                 ok) decision=confirmed ;;
+                 unchanged|provisional|partial) ;;
+                 *) decision=error ;;
+               esac ;;
+            3) decision=held ;;
+            *) decision=error ;;
+          esac
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          if [[ "$decision" == held ]]; then echo "::warning::Ranking held for quality checks"; fi
+          if [[ "$decision" == error ]]; then exit 1; fi
       - name: Preserve snapshots, pending requests and failure status
         if: always() && steps.prepare.outcome == 'success'
         run: python scripts/data_branch.py persist
@@ -92,20 +107,37 @@ jobs:
         run: |
           python - <<'PY'
           import json, os
+          from collections import Counter
           from pathlib import Path
           from datetime import date
           started = (Path(os.environ['RUNNER_TEMP']) / 'collection-start').stat().st_mtime_ns
           root = Path('.marketcap-data/ticker-v2')
+          policy = json.loads(Path('config/settings.json').read_text())
           target = None
+          ranking_state = "unavailable"
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               for filename in ('close-status.json', 'status.json'):
                   path = root / filename
                   if not path.exists() or path.stat().st_mtime_ns < started:
                       continue
                   status = json.loads(path.read_text())
+                  if filename == 'status.json':
+                      ranking_state = status['state']
+                      if ranking_state == 'ok':
+                          ranking_state = 'confirmed'
                   if filename == 'close-status.json':
                       start, end = status['start_date'], status['end_date']
                       target = end if start == end else f'{start} through {end}'
+                      chart = Counter(status.get('dated_chart', {}).values())
+                      new = status.get('chart_first_attempts', 0)
+                      repeat = status.get('chart_repeat_attempts', 0)
+                      skipped = status.get('chart_candidates', 0) - new - repeat
+                      summary.write(f"- Dated chart requests: {new} first, {repeat} repeat, {skipped} not attempted this run\n")
+                      reasons = Counter(reason for rows in status.get('batch_issues_by_date', {}).values()
+                                        for reason in rows.values())
+                      summary.write(f"- Daily batch issues: {dict(reasons)}\n"
+                                    f"- Dated chart outcomes: {dict(chart)}\n"
+                                    f"- HTTP requests: {status.get('api_requests', 0)}\n")
                   elif provisional := status.get('provisional_trade_date'):
                       target = f'{provisional} (provisional)'
                   elif not target and (expected := status.get('expected_trade_date')):
@@ -114,7 +146,7 @@ jobs:
                       target = end if start == end else f'{start} through {end}'
                   summary.write(f'## {filename}\n\n')
                   for key in ('state', 'expected_trade_date', 'start_date', 'end_date',
-                              'updated_dates', 'unrecoverable_dates', 'unresolved_holds', 'error'):
+                              'updated_dates', 'held_dates', 'collection_failures', 'unrecoverable_dates', 'unresolved_holds', 'error'):
                       if key in status:
                           summary.write(f'- **{key}**: `{status[key]}`\n')
               for path in sorted((root / 'coverage').glob('*.json')):
@@ -122,10 +154,14 @@ jobs:
                       continue
                   coverage = json.loads(path.read_text())
                   if comparison := coverage.get('continuity'):
+                      prior = comparison['eligible_prior']
+                      ratio = f"{comparison['eligible_missing']/prior:.2%}" if prior else "unavailable"
                       decision = 'HOLD' if comparison['held'] else 'PASS'
                       summary.write(f"- {path.stem} continuity ({decision}), baseline {comparison['baseline']}: "
-                                    f"{comparison['eligible_missing']}/{comparison['eligible_prior']} missing; "
-                                    f"top: {', '.join(comparison['missing_top']) or 'none'}; "
+                                    f"{comparison['eligible_missing']}/{comparison['eligible_prior']} missing ({ratio}); "
+                                    f"hold at {policy['hold_missing_ratio']:.2%} or any missing from the "
+                                    f"prior top {policy['protected_top_ranks']}; "
+                                    f"missing top: {', '.join(comparison['missing_top']) or 'none'}; "
                                     f"reasons: {comparison['counts']}\n")
                   for name, check in coverage.get('checks', {}).items():
                       n, total = check['count'], check['total']
@@ -133,8 +169,9 @@ jobs:
                       summary.write(f"- {path.stem} {name} ({outcome}): {n}/{total} ({n/total:.2%}), "
                                     f"minimum {check['minimum']:.2%}, "
                                     f"shortfall {check['shortfall']}\n")
-          if target:
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'ranking_state={ranking_state}', file=output)
+              if target:
                   print(f'target_dates={target}', file=output)
           PY
       - name: Export last validated data and current status
@@ -197,6 +234,7 @@ jobs:
       - name: Report collection or deployment failure
         env:
           COLLECT_JOB: ${{ needs.collect.result }}
+          DECISION: ${{ needs.collect.outputs.ranking_state }}
           COLLECT_STEP: ${{ needs.collect.outputs.collection_outcome }}
           TARGET_DATES: ${{ needs.collect.outputs.target_dates }}
           EXPECTED_ID: ${{ needs.collect.outputs.publication_id }}
@@ -208,7 +246,8 @@ jobs:
           DEPLOY_JOB: ${{ needs.deploy.result }}
         run: |
           {
-            echo "- Ranking collection: ${COLLECT_STEP:-skipped} (target: ${TARGET_DATES:-unknown})"
+            echo "- Collection step: ${COLLECT_STEP:-skipped}"
+            echo "- Ranking decision: ${DECISION:-error} (target: ${TARGET_DATES:-unknown})"
             echo "- Latest validated ranking in artifact: ${ARTIFACT_DATE:-unavailable}"
             echo "- Pages deployment: ${DEPLOY_STEP:-skipped}"
             echo "- Live verification: ${LIVE_STATUS:-skipped}"
@@ -220,6 +259,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           test "$COLLECT_JOB" = success
           test "$COLLECT_STEP" = success
+          test -n "$DECISION"
+          test "$DECISION" != error
           test "$DEPLOY_JOB" = success
           test "$LIVE_STATUS" = verified
           test -n "$EXPECTED_ID"

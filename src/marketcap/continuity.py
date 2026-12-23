@@ -82,6 +82,13 @@ def check_candidate(store: Store, day: str, ranked: set, coverage: dict | None, 
     earlier = [d for d in store.dates() if str(d) < day]
     if earlier:
         comparison = compare_ranking(store.load(earlier[-1]), ranked, coverage, settings)
+        shortfalls = {
+            name: check["shortfall"]
+            for name, check in coverage.get("checks", {}).items()
+            if check["shortfall"]
+        }
+        if shortfalls:
+            comparison["coverage_shortfalls"] = shortfalls
         coverage["continuity"] = comparison
     atomic_json(store.root / "coverage" / f"{day}.json", coverage)
     if earlier and comparison["held"]:

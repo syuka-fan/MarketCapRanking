@@ -15,7 +15,7 @@ from marketcap.models import DataError, Settings
 from marketcap.pipeline import run
 from marketcap.providers.yahoo import YahooProvider
 from marketcap.provisional import collect_provisional
-from marketcap.storage import atomic_json
+from marketcap.storage import Store, atomic_json
 
 
 def main() -> int:
@@ -145,7 +145,19 @@ def main() -> int:
                     result["state"] = "partial"
                 atomic_json(args.data_dir / "status.json", result)
             print(json.dumps(result, ensure_ascii=False))
-            return 1 if result["state"] in {"incomplete", "held"} else 0
+            if result["state"] == "held":
+                holds = Store(args.data_dir).load_holds()
+                if (
+                    result.get("collection_failures")
+                    or result.get("unrecoverable_dates")
+                    or any(
+                        holds.get(day, {}).get("reason") == "missing_evidence"
+                        for day in result.get("held_dates", [])
+                    )
+                ):
+                    return 1
+                return 3  # Quality hold, distinguishable from a collection failure in CI.
+            return 1 if result["state"] == "incomplete" else 0
         if args.command == "probe":
             settings = Settings.read(args.settings)
             provider = YahooProvider(settings, args.output.parent)

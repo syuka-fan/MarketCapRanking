@@ -271,6 +271,8 @@ def run(
                         )
                 except RankingHeld as exc:
                     decision = exc.comparison.copy()
+                    if shortfalls := decision.get("coverage_shortfalls"):
+                        status.setdefault("collection_failures", {})[exc.day] = shortfalls
                     if holds.get(exc.day, {}).get("withhold_existing"):
                         decision["withhold_existing"] = True
                     elif day in dates and decision["baseline"]:
