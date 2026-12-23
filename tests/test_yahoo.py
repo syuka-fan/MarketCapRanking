@@ -408,3 +408,29 @@ def test_partition_exchange_mismatch_retries_and_records_original_row(
     assert issue["expected_exchange"] == "NGM"
     assert issue["row"]["exchange"] == "PNK"
     assert issue["row"]["symbol"] == "ENGY"
+
+
+@pytest.mark.parametrize("reverse_overlaps", [False, True])
+def test_restart_overlapping_pages_without_mixing_scans(
+    tmp_path, settings, monkeypatch, reverse_overlaps
+):
+    provider = YahooProvider(replace(settings, max_retries=3), tmp_path)
+    calls = []
+
+    def screen(query, *, sortField, sortAsc, size, offset, session):
+        assert sortField == "ticker"
+        calls.append((sortAsc, size, offset))
+        overlap = size == 250 and (sortAsc or reverse_overlaps)
+        ticker = "OLD" if overlap else ("BETA", "ALPHA")[offset if not sortAsc else 1 - offset]
+        return {"total": 2, "quotes": [quote(ticker)]}
+
+    monkeypatch.setattr("marketcap.providers.yahoo.yf.screen", screen)
+    monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(provider, "_text", lambda url: "directory")
+    result = provider.fetch_universe(require_closed=True)
+    assert sorted(q["symbol"] for q in result["quotes"]) == ["ALPHA", "BETA"]
+    scans = [(True, 250), (False, 250)]
+    if reverse_overlaps:
+        scans.append((True, 200))
+    assert calls == [(asc, size, i) for asc, size in scans for i in (0, 1)]
+    assert len(provider.screener_issues) == len(scans) - 1

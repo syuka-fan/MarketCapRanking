@@ -146,7 +146,7 @@ def test_etf_retry_keeps_already_validated_stock_pages(tmp_path, settings, monke
         ]
     )
 
-    def screen(offset, size=250, *, etf=False, exchange=None):
+    def screen(offset, size=250, *, etf=False, exchange=None, descending=False):
         calls.append((etf, offset))
         if size == 1:
             return {"total": 2, "quotes": [quote("ETF")]}

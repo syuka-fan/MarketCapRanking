@@ -619,7 +619,13 @@ class YahooProvider:
         return response.text
 
     def screen(
-        self, offset: int, size: int = 250, *, etf: bool = False, exchange: str | None = None
+        self,
+        offset: int,
+        size: int = 250,
+        *,
+        etf: bool = False,
+        exchange: str | None = None,
+        descending: bool = False,
     ) -> dict:
         query_type = yf.ETFQuery if etf else yf.EquityQuery
         query = query_type(
@@ -643,7 +649,7 @@ class YahooProvider:
                 offset=offset,
                 size=size,
                 sortField="ticker",
-                sortAsc=True,
+                sortAsc=not descending,
                 session=self.session,
             )
         except DataError:
@@ -775,21 +781,29 @@ class YahooProvider:
         return result
 
     def _retry_pages(self, require_closed, etf, exchange=None):
+        # A moving page boundary can duplicate a ticker. Start a new full scan
+        # with different boundaries before resorting to exchange partitions.
+        scan = {}
         for attempt in range(self.settings.max_retries + 1):
             try:
-                return self._fetch_pages(require_closed, etf, exchange)
+                return self._fetch_pages(require_closed, etf, exchange, **scan)
             except UniverseChanged as exc:
-                if (
-                    (exchange is None and isinstance(exc, DuplicateTicker))
-                    or attempt == self.settings.max_retries
-                    or self.budget.stop_reason
-                ):
+                remaining = self.settings.max_retries - attempt
+                if not remaining or self.budget.stop_reason:
                     raise
-                print(f"{exc}; restarting {exchange or 'the affected screener'}", flush=True)
+                if exchange is None and isinstance(exc, DuplicateTicker):
+                    if remaining == 1 or "size" in scan:
+                        raise
+                    scan = {"size": 200} if scan else {"descending": True}
+                print(
+                    f"{exc}; restarting {exchange or 'the affected screener'} "
+                    f"from offset 0 ({scan or 'default order'})",
+                    flush=True,
+                )
                 time.sleep(3 * (attempt + 1))
         raise DataError("No complete Yahoo universe received")
 
-    def _fetch_pages(self, require_closed, etf, exchange):
+    def _fetch_pages(self, require_closed, etf, exchange, **scan):
         quotes = []
         seen = set()
         screener = "ETF" if etf else "equity"
@@ -799,7 +813,7 @@ class YahooProvider:
             options = {"etf": True} if etf else {}
             if exchange:
                 options["exchange"] = exchange
-            response = self.screen(len(quotes), **options)
+            response = self.screen(len(quotes), **options, **scan)
             total = response.get("total")
             if (
                 exchange
