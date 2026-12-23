@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import date
 
+import httpx
 import pytest
 from test_yahoo import NASDAQ, OTHER, bundle, quote
 
@@ -162,3 +163,42 @@ def test_etf_retry_keeps_already_validated_stock_pages(tmp_path, settings, monke
     monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
     assert len(provider.fetch_universe()["quotes"]) == 3
     assert [c for c in calls if not c[0]] == [(False, 0)]
+
+
+def test_share_page_drift_discards_all_old_rows_and_restarts_only_affected_list():
+    from marketcap.providers.supplements import _fetch_units
+
+    calls = []
+    pages = iter([(2, "OLD"), (3, "B"), (2, "A"), (2, "B")])
+
+    def request(method, url, json):
+        calls.append(json["range"][0])
+        total, ticker = next(pages)
+        row = {"s": f"AMEX:{ticker}", "d": [ticker, "fund", "etf", 25, "USD", "AMEX"]}
+        return httpx.Response(200, json={"totalCount": total, "data": [row]})
+
+    result = _fetch_units(request, ETF_COLUMNS, [], 1)
+    assert calls == [0, 1, 0, 1]
+    assert etf_units(result) == {"A": "25", "B": "25"}
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+def test_share_page_drift_respects_retry_limit_and_never_retries_bad_totals(limit):
+    from marketcap.providers.supplements import ShareListChanged, _fetch_units
+
+    offsets = []
+
+    def request(method, url, json):
+        offsets.append(json["range"][0])
+        total = 2 + offsets[-1] if not invalid else None
+        return httpx.Response(200, json={"totalCount": total, "data": [{}]})
+
+    invalid = False
+    with pytest.raises(ShareListChanged):
+        _fetch_units(request, STOCK_COLUMNS, [], limit)
+    assert offsets == [0, 1] * (limit + 1)
+    offsets.clear()
+    invalid = True
+    with pytest.raises(DataError, match="Invalid ticker shares"):
+        _fetch_units(request, STOCK_COLUMNS, [], limit)
+    assert offsets == [0]

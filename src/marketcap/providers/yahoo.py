@@ -673,7 +673,11 @@ class YahooProvider:
                 http_requests=self.requests_made,
             )
         if set(self.settings.security_types) & {"ADR", "ETF"}:
-            equities.update(fetch_supplements(self.budget, "ETF" in self.settings.security_types))
+            equities.update(
+                fetch_supplements(
+                    self.budget, "ETF" in self.settings.security_types, self.settings.max_retries
+                )
+            )
             equities.update(
                 captured_at=datetime.now(UTC).isoformat(), http_requests=self.requests_made
             )

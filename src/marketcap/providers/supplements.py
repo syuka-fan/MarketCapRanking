@@ -82,7 +82,53 @@ def stock_units(bundle: dict, *, qualified=False) -> dict:
     return _units(bundle, STOCK_COLUMNS, etf=False, qualified=qualified)
 
 
-def fetch_supplements(budget, include_etf: bool) -> dict:
+class ShareListChanged(DataError):
+    """Discard the affected stock or ETF list when page totals disagree."""
+
+
+def _read_units(request, columns, filters):
+    rows, total = [], None
+    while total is None or len(rows) < total:
+        payload = {
+            "filter": filters,
+            "columns": columns,
+            "sort": {"sortBy": "name", "sortOrder": "asc"},
+            "range": [len(rows), len(rows) + 1000],
+        }
+        page = request("POST", "https://scanner.tradingview.com/america/scan", json=payload).json()
+        count = page.get("totalCount")
+        if type(count) is not int or count <= 0:
+            raise DataError("Invalid ticker shares universe size")
+        if total is not None and count != total:
+            raise ShareListChanged(
+                f"Ticker shares universe changed during pagination ({total} to {count})"
+            )
+        total = count
+        if not page.get("data"):
+            raise DataError("Ticker shares pagination ended early")
+        rows.extend(page["data"])
+    return {
+        "columns": columns,
+        "totalCount": total,
+        "data": rows,
+        "captured_at": datetime.now(UTC).isoformat(),
+        "source": "TradingView ticker shares outstanding",
+    }
+
+
+def _fetch_units(request, columns, filters, max_retries):
+    for attempt in range(max_retries + 1):
+        try:
+            return _read_units(request, columns, filters)
+        except ShareListChanged as exc:
+            if attempt == max_retries:
+                raise
+            # The shared budget paces every request, including restarted lists.
+            label = "ETF" if columns == ETF_COLUMNS else "stock/ADR"
+            print(f"{exc}; restarting {label} shares ({attempt + 1}/{max_retries})", flush=True)
+
+
+def fetch_supplements(budget, include_etf: bool, max_retries: int) -> dict:
     def request(method, url, **kwargs):
         budget.acquire()
         try:
@@ -106,34 +152,8 @@ def fetch_supplements(budget, include_etf: bool) -> dict:
         directories[market] = text
     result = {"kis_directories": directories}
 
-    def fetch_units(columns, filters):
-        rows, total = [], None
-        while total is None or len(rows) < total:
-            payload = {
-                "filter": filters,
-                "columns": columns,
-                "sort": {"sortBy": "name", "sortOrder": "asc"},
-                "range": [len(rows), len(rows) + 1000],
-            }
-            page = request(
-                "POST", "https://scanner.tradingview.com/america/scan", json=payload
-            ).json()
-            count = page.get("totalCount")
-            if not isinstance(count, int) or count <= 0 or (total is not None and count != total):
-                raise DataError("Ticker shares universe changed during pagination")
-            total = count
-            if not page.get("data"):
-                raise DataError("Ticker shares pagination ended early")
-            rows.extend(page["data"])
-        return {
-            "columns": columns,
-            "totalCount": total,
-            "data": rows,
-            "captured_at": datetime.now(UTC).isoformat(),
-            "source": "TradingView ticker shares outstanding",
-        }
-
-    result["stock_shares"] = fetch_units(
+    result["stock_shares"] = _fetch_units(
+        request,
         STOCK_COLUMNS,
         [
             {"left": "type", "operation": "in_range", "right": ["stock", "dr"]},
@@ -143,16 +163,19 @@ def fetch_supplements(budget, include_etf: bool) -> dict:
                 "right": ["NASDAQ", "NYSE", "AMEX", "CBOE"],
             },
         ],
+        max_retries,
     )
     stock_units(result["stock_shares"], qualified=True)
     if include_etf:
         # ETF units use a different field from stock/ADR share-class shares.
-        result["etf_shares"] = fetch_units(
+        result["etf_shares"] = _fetch_units(
+            request,
             ETF_COLUMNS,
             [
                 {"left": "type", "operation": "equal", "right": "fund"},
                 {"left": "subtype", "operation": "equal", "right": "etf"},
             ],
+            max_retries,
         )
         etf_units(result["etf_shares"], qualified=True)
     return result
