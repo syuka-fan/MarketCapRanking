@@ -97,7 +97,7 @@ test('held date, selected date omissions and returning tickers are distinguishab
   const fixture = createMarketFixture();
   const day = fixture.index.dates.at(-1)!;
   fixture.index.status = { ...fixture.index.status, state: 'error', held_date: '2026-10-01',
-    continuity: { missing: { ABC: 'late_quote' }, missing_top: ['ABC'], eligible_missing: 1 } };
+    continuity: { missing: { ABC: 'late_quote' }, missing_top: ['ABC'], eligible_missing: 1, eligible_prior: 20, hold_missing_ratio: 0.03, required_recoveries: 1 } };
   fixture.days[day].rows[0].change_state = 'returning';
   await mockMarket(page, fixture);
   await page.route('**/data/days/' + day + '.json', route => route.fulfill({
@@ -105,6 +105,7 @@ test('held date, selected date omissions and returning tickers are distinguishab
   }));
   await page.goto('/');
   await expect(page.locator('#notice')).toContainText('2026-10-01 순위 확정 보류');
+  await expect(page.locator('#notice')).toContainText('누락률 5.00% · 확정 기준 3% 미만 · 최소 1개 추가 확인 필요');
   await expect(page.locator('#asof-date')).toHaveText('2026.09.30');
   await expect(page.locator('#rows')).toContainText('재등장');
   await page.locator('#omissions summary').click();

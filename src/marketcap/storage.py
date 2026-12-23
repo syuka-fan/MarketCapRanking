@@ -92,6 +92,62 @@ class Store:
                 holds.setdefault(old["held_date"], old["continuity"])
         return holds
 
+    def save_candidate(self, day: str, bundle: dict, coverage: dict) -> str:
+        """The hold becomes the revision pointer only after all evidence is durable."""
+        document = {"bundle": bundle, "coverage": coverage}
+        revision = hashlib.sha256(json_bytes(document)).hexdigest()
+        path = self.root / "candidates" / day / "revisions" / f"{revision}.json"
+        if not path.exists():
+            atomic_json(path, document)
+        return revision
+
+    def load_candidate(self, day: str) -> dict | None:
+        hold = self.load_holds().get(day)
+        if not hold:
+            return None
+        revision = hold.get("candidate_revision")
+        if not revision:
+            # Legacy collectors could keep a stale bundle beside a newer held
+            # capture. Pair only a complete, matching session with its report.
+            directory = self.root / "close-requests" / f"{day}_{day}"
+            universe = directory / "universe.json"
+            retry = directory / "verified-for-retry.json"
+            report = self.root / "close-status.json"
+            if not all(p.is_file() for p in (universe, retry, report)):
+                return None
+            status = json.loads(report.read_text())
+            if status["state"] != "partial" or status["end_date"] != day:
+                return None
+            evidence = json.loads(retry.read_text())
+            if (
+                evidence.get("verified_at") != status.get("completed_at")
+                or evidence.get("trade_date") != day
+            ):
+                return None
+            bundle = json.loads(universe.read_text())
+            if bundle["captured_at"] != evidence["universe_captured_at"] or bundle[
+                "captured_at"
+            ] != status.get("universe_captured_at"):
+                return None
+            path = self.root / "bundles" / f"{day}.json"
+            if (
+                path.exists()
+                and json.loads(path.read_text())["captured_at"] >= bundle["captured_at"]
+            ):
+                return None
+            bundle.update(trade_date=day, closing_prices=evidence)
+            return {"bundle": bundle, "coverage": {"history_errors": status["failed_tickers"]}}
+        if len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision):
+            raise DataError("Invalid held candidate revision")
+        path = self.root / "candidates" / day / "revisions" / f"{revision}.json"
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != revision:
+            raise DataError("Held candidate does not match its revision")
+        candidate = json.loads(raw)
+        if candidate["bundle"].get("trade_date") != day:
+            raise DataError("Held candidate date mismatch")
+        return candidate
+
     def save_holds(self, holds: dict) -> None:
         atomic_json(self.root / "holds.json", holds)
 

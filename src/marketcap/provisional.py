@@ -14,6 +14,7 @@ from marketcap.providers.yahoo import (
     issuer_name,
     select_universe,
     ticker_capitalization,
+    validate_listing,
 )
 from marketcap.ranking import rank_instruments
 from marketcap.storage import Store, atomic_json
@@ -49,10 +50,8 @@ def collect_provisional(provider: YahooProvider, now: datetime | None = None) ->
             valid, excluded, stale = {}, [], []
             for ticker, quote in selected.items():
                 try:
-                    if quote.get("currency") != "USD" or quote.get("quoteType") not in {
-                        "EQUITY",
-                        "ETF",
-                    }:
+                    validate_listing(quote, listings[ticker])
+                    if quote.get("currency") != "USD":
                         raise DataError("Not a USD equity or ETF")
                     timestamp = quote.get("regularMarketTime")
                     if not isinstance(timestamp, (int, float)):

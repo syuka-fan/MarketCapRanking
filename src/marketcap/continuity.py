@@ -1,7 +1,7 @@
 """Compare a closing candidate with the last published ticker ranking."""
 
 from collections import Counter
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
 from marketcap.models import DataError, Settings
 from marketcap.storage import Store, atomic_json
@@ -25,6 +25,10 @@ def omission_reasons(coverage: dict) -> dict[str, str]:
             code = "wrong_date"
         elif "outside the closing session" in reason:
             code = "late_quote"
+        elif "instrument_type_mismatch" in reason:
+            code = "instrument_type_mismatch"
+        elif "exchange_mismatch" in reason:
+            code = "exchange_mismatch"
         elif "shares outstanding" in reason:
             code = "invalid_shares"
         elif "company name" in reason:
@@ -54,7 +58,10 @@ def compare_ranking(prior: dict, ranked: set, coverage: dict, settings: Settings
     counts = Counter(missing.values())
     lost = len(missing) - counts["left_directory"]
     threshold = Decimal(str(settings.hold_missing_ratio))
+    allowed = max(0, int((continuing * threshold).to_integral_value(rounding=ROUND_CEILING)) - 1)
     return {
+        "hold_missing_ratio": settings.hold_missing_ratio,
+        "required_recoveries": max(len(top), lost - allowed),
         "baseline": prior["trade_date"],
         "missing": missing,
         "counts": dict(counts),

@@ -234,3 +234,167 @@ def test_migrate_held_date_after_legacy_status_was_overwritten(tmp_path):
     assert store.load_holds() == {str(DAY): comparison}
     store.save_holds({})
     assert store.load_holds() == {}
+
+
+def test_held_live_candidate_replays_even_with_existing_snapshot(
+    tmp_path, settings, now, monkeypatch
+):
+    prior = bundle()
+    prior.update(trade_date=str(PRIOR), captured_at="2026-09-29T23:00:00+00:00")
+    for q in prior["quotes"]:
+        q["regularMarketTime"] -= 86400
+    archive(tmp_path, PRIOR, prior)
+    replay(tmp_path, PRIOR, settings, now)
+    archive(tmp_path, DAY, bundle())
+    replay(tmp_path, DAY, settings, now)
+    held = bundle()
+    held["quotes"][0]["regularMarketTime"] -= 86400
+    provider = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(provider, "fetch_bundle", lambda day: held)
+    first = run(provider, settings, tmp_path, now=now)
+    assert first["state"] == "held"
+    again = replay(tmp_path, DAY, settings, now, True)
+    assert again["state"] == "held"
+    assert again["continuity"] == first["continuity"]
+    assert Store(tmp_path).load_candidate(str(DAY))["bundle"] == held
+    assert Store(tmp_path).dates() == [PRIOR, DAY]
+
+
+@pytest.mark.parametrize("change", [None, "exchange", "type", "name", "action", "previous_session"])
+def test_same_session_units_need_matching_listing_and_no_actions(tmp_path, settings, now, change):
+    from marketcap.providers.yahoo import select_universe, share_checkpoint
+
+    original = bundle()
+    original["quotes"][0]["exchange"] = "NMS"
+    selected, listings, coverage = select_universe(original, settings)
+    rows = share_checkpoint(original, selected, listings, coverage["rejected_share_evidence"])
+    current = bundle()
+    current["quotes"][0].update(exchange="NMS", sharesOutstanding=None)
+    if change == "exchange":
+        current["quotes"][0]["exchange"] = "NYQ"
+    elif change == "type":
+        current["quotes"][0]["quoteType"] = "ETF"
+    elif change == "name":
+        current["nasdaqlisted"] = current["nasdaqlisted"].replace("Alpha Inc.", "New Corp.")
+    elif change == "action":
+        current["quotes"][0]["corporateActions"] = [{"type": "SPLIT"}]
+    elif change == "previous_session":
+        rows["captured_at"] = "2026-09-29T23:00:00+00:00"
+    current["previous_shares"] = rows
+    selected, _, coverage = select_universe(current, settings)
+    assert selected["ALPHA"]["sharesOutstanding"] == (None if change else "100.0")
+    assert coverage["reused_shares"] == ([] if change else ["ALPHA"])
+
+
+@pytest.mark.parametrize("close", [10, 777, None])
+def test_follow_up_requires_dated_bar_and_uses_held_share_counts(
+    tmp_path, settings, now, monkeypatch, close
+):
+    from datetime import UTC
+
+    from marketcap.market_closes import recover_held_bars
+    from marketcap.providers.yahoo import select_universe
+
+    prior = bundle()
+    prior.update(trade_date=str(PRIOR), captured_at="2026-09-29T23:00:00+00:00")
+    for row in prior["quotes"]:
+        row["regularMarketTime"] -= 86400
+    archive(tmp_path, PRIOR, prior)
+    replay(tmp_path, PRIOR, settings, now)
+    data = bundle()
+    data["quotes"][0]["regularMarketTime"] -= 86400
+    data["closing_prices"] = {**closing_evidence(data), "prices": []}
+    provider = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(provider, "fetch_bundle", lambda day: data)
+    assert run(provider, settings, tmp_path, now=now)["state"] == "held"
+    store = Store(tmp_path)
+    next_provider = YahooProvider(settings, tmp_path)
+    next_data = bundle()
+    next_data["quotes"][0]["sharesOutstanding"] = 9999
+    _, listings, _ = select_universe(next_data, settings)
+    raw = {
+        "tickers": ["ALPHA"],
+        "fetched_at": "2026-10-01T15:30:00+00:00",
+        "payload": history(["ALPHA"], [DAY], close),
+    }
+    report = {}
+    rows = recover_held_bars(
+        next_provider,
+        YahooDailyBatch(next_provider),
+        listings,
+        DAY,
+        report,
+        candidate=store.load_candidate(str(DAY)),
+        batches=[raw],
+    )
+    if close != 10:
+        assert rows == {}
+        assert report["follow_up"]["conflicts"] == (["ALPHA"] if close else [])
+        assert store.dates() == [PRIOR]
+        return
+    follow_now = datetime(2026, 10, 1, 16, tzinfo=UTC)
+    result = run(
+        next_provider, settings, tmp_path, now=follow_now, start=DAY, end=DAY, archives_only=True
+    )
+    assert result["state"] == "ok"
+    assert store.load_holds() == {}
+    rank = next(row for row in store.load(DAY)["rankings"] if row["ticker"] == "ALPHA")
+    assert rank["market_cap_usd"] == "1000.00"
+    assert replay(tmp_path, DAY, settings, follow_now, True)["state"] == "unchanged"
+    path = next(tmp_path.glob("close-requests/*/follow-up/*.json"))
+    path.write_text("{}")
+    with pytest.raises(DataError, match="revision mismatch"):
+        replay(tmp_path, DAY, settings, follow_now, True)
+
+
+def test_next_session_rechecks_held_date_before_new_ranking(tmp_path, settings, now, monkeypatch):
+    from datetime import UTC
+
+    next_day = date(2026, 10, 1)
+    after = datetime(2026, 10, 1, 23, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after
+
+    monkeypatch.setattr("marketcap.market_closes.datetime", Clock)
+    prior = bundle()
+    prior.update(trade_date=str(PRIOR), captured_at="2026-09-29T23:00:00+00:00")
+    for row in prior["quotes"]:
+        row["regularMarketTime"] -= 86400
+    archive(tmp_path, PRIOR, prior)
+    replay(tmp_path, PRIOR, settings, now)
+    data = bundle()
+    data["quotes"][0]["regularMarketTime"] -= 86400
+    data["closing_prices"] = {**closing_evidence(data), "prices": []}
+    provider = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(provider, "fetch_bundle", lambda day: data)
+    assert run(provider, settings, tmp_path, now=now)["state"] == "held"
+    atomic_json(
+        tmp_path / "closing-prices" / f"{DAY}.json",
+        {
+            "trade_date": str(DAY),
+            "prices": [],
+            "missing_tickers": ["ALPHA"],
+            "missing_in_latest_fetch": ["ALPHA"],
+        },
+    )
+    current = bundle()
+    current.update(trade_date=str(next_day), captured_at=after.isoformat())
+    for row in current["quotes"]:
+        row["regularMarketTime"] += 86400
+        row["sharesOutstanding"] = 999
+    newer = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(
+        YahooDailyBatch, "fetch", lambda self, tickers, start, end: history(tickers, [end])
+    )
+    report = collect_market_closes(newer, now=after, bundle=current)
+    assert report["follow_up"]["recovered"] == 1
+    monkeypatch.setattr(
+        newer, "fetch_bundle", lambda day: {**current, "closing_prices": newer.captured_closes}
+    )
+    status = run(newer, settings, tmp_path, now=after)
+    assert status["updated_dates"] == [str(DAY), str(next_day)]
+    assert Store(tmp_path).load(next_day)["coverage"]["continuity"]["baseline"] == str(DAY)
+    assert Store(tmp_path).load_holds() == {}

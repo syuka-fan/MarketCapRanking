@@ -30,6 +30,7 @@ def history(tickers, days, close=10):
                             "symbol": ticker,
                             "currency": "USD",
                             "exchangeTimezoneName": "America/New_York",
+                            "exchangeName": "NYQ" if ticker == "BETA" else "NMS",
                             "instrumentType": "EQUITY",
                             "dataGranularity": "1d",
                         },
@@ -479,8 +480,6 @@ def test_dated_chart_prioritizes_previous_rank_and_respects_budget(
 ):
     from types import SimpleNamespace
 
-    from marketcap.daily_history import BAD_METADATA
-
     data = bundle()
     for q in data["quotes"]:
         q["regularMarketTime"] += 85
@@ -514,14 +513,15 @@ def test_dated_chart_prioritizes_previous_rank_and_respects_budget(
     monkeypatch.setattr(provider.session, "get", get)
     report = collect_market_closes(provider, now=now, bundle=data)
     assert calls == ["BETA"]
-    assert report["dated_chart"] == {"BETA": BAD_METADATA if wrong_type else "recovered"}
+    assert report["dated_chart"] == {
+        "BETA": "instrument_type_mismatch" if wrong_type else "recovered"
+    }
     assert report["api_requests"] == 1
     prices = json.loads((tmp_path / "closing-prices/2026-09-30.json").read_text())["prices"]
     assert [row["close"] for row in prices] == ([] if wrong_type else ["123"])
 
 
 def test_batch_rejects_etf_bar_for_common_stock(tmp_path, settings, now, monkeypatch):
-    from marketcap.daily_history import BAD_METADATA
 
     data = bundle()
     for row in data["quotes"]:
@@ -536,7 +536,7 @@ def test_batch_rejects_etf_bar_for_common_stock(tmp_path, settings, now, monkeyp
     monkeypatch.setattr(YahooDailyBatch, "fetch", wrong_type)
     report = collect_market_closes(YahooProvider(settings, tmp_path), now=now, bundle=data)
     assert report["counts_by_date"] == {"2026-09-30": 0}
-    assert list(report["failed_tickers"].values()) == [BAD_METADATA] * 3
+    assert list(report["failed_tickers"].values()) == ["instrument_type_mismatch"] * 3
 
 
 def test_retry_after_chart_http_failure_advances_and_reuses_prices(
@@ -673,3 +673,52 @@ def test_cli_reports_both_below_minimum_coverage_and_hold(tmp_path, settings, no
     assert status["state"] == "held"
     assert status["collection_failures"][day] == {"quoted": 2, "validated closes": 2}
     assert Store(tmp_path).dates() == [previous]
+
+
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("symbol", "WRONG", "symbol_mismatch"),
+        ("currency", "KRW", "currency_mismatch"),
+        ("instrumentType", "ETF", "instrument_type_mismatch"),
+        ("exchangeName", "PNK", "exchange_mismatch"),
+        ("exchangeTimezoneName", "Europe/London", "timezone_mismatch"),
+    ],
+)
+def test_misidentified_daily_history_is_quarantined(field, value, reason):
+    day = date(2026, 9, 30)
+    payload = history(["ALPHA"], [day])
+    payload["result"][0]["response"][0]["meta"][field] = value
+    values, errors = normalize_batch(
+        payload,
+        ["ALPHA"],
+        [day],
+        expected_types={"ALPHA": "EQUITY"},
+        listings={"ALPHA": {"exchange": "XNAS"}},
+    )
+    assert not values
+    assert errors == {"ALPHA": reason}
+
+
+def test_spark_uses_one_day_range_for_latest_closed_session(tmp_path, settings, now, monkeypatch):
+    from types import SimpleNamespace
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("marketcap.market_closes.datetime", Clock)
+    provider = YahooProvider(settings, tmp_path)
+    ranges = []
+
+    def get(url, params):
+        ranges.append(params["range"])
+        return SimpleNamespace(status_code=200, json=lambda: {"spark": {"result": []}})
+
+    monkeypatch.setattr(provider.session, "get", get)
+    history_client = YahooDailyBatch(provider)
+    day = date(2026, 9, 30)
+    history_client.fetch(["ALPHA"], day, day)
+    history_client.fetch(["ALPHA"], date(2026, 9, 29), day)
+    assert ranges == ["1d", "1mo"]

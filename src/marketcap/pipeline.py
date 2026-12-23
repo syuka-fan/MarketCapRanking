@@ -238,6 +238,10 @@ def run(
             if target_start > target_end:
                 raise DataError("Start date must be on or before end date")
             targets = list(sessions(target_start, target_end))
+            if daily_update and getattr(provider, "follow_up", None):
+                prior = date.fromisoformat(provider.follow_up["trade_date"])
+                if prior < latest:
+                    targets.insert(0, prior)
             status["unrecoverable_dates"] = []
             for day in targets:
                 update_latest = daily_update and day == latest
@@ -246,6 +250,7 @@ def run(
                 if (
                     getattr(provider, "latest_only", False)
                     and (day != latest or archives_only)
+                    and not holds.get(str(day), {}).get("candidate_revision")
                     and not (root / "bundles" / f"{day}.json").exists()
                 ):
                     if (root / "pending" / str(day)).exists() and provider.name == "yahoo":

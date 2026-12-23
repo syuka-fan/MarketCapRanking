@@ -185,6 +185,7 @@ async function renderChart() {
 
 const reasonNames: Record<string, string> = {
   wrong_date: '거래일 불일치', late_quote: '마감 시각 초과', invalid_shares: '발행주식 수 오류',
+  instrument_type_mismatch: '상품 유형 불일치', exchange_mismatch: '거래소 불일치',
   missing_name: '종목명 누락', unquoted: '시세 미수신', left_directory: '대상 명부에서 제외', other: '기타 검증 실패',
 };
 
@@ -312,6 +313,12 @@ async function boot() {
       const check = index.status.continuity;
       const reason = check.reason === 'missing_evidence' ? '당일 검증 원본 부족' : '기존 대상 종목 ' + check.eligible_missing + '개 미확인';
       messages.push(index.status.held_date + ' 순위 확정 보류 · ' + reason + '. 최근 확정 거래일 ' + (closedDates.at(-1) ?? '없음') + '.');
+      if (check.eligible_prior && check.eligible_missing !== null && check.hold_missing_ratio) {
+        const rate = (100 * check.eligible_missing / check.eligible_prior).toFixed(2);
+        const limit = Number((100 * check.hold_missing_ratio).toFixed(4));
+        messages.push(`누락률 ${rate}% · 확정 기준 ${limit}% 미만` +
+          (check.required_recoveries ? ` · 최소 ${number.format(check.required_recoveries)}개 추가 확인 필요` : ''));
+      }
       if ((index.status.unresolved_holds?.length ?? 0) > 1)
         messages.push('미해결 보류 거래일 · ' + index.status.unresolved_holds!.join(', '));
       if (check.missing_top.length) messages.push('누락된 상위 종목 · ' + check.missing_top.join(', '));

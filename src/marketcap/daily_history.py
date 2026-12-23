@@ -7,6 +7,16 @@ from pathlib import Path
 from marketcap.calendar import NEW_YORK
 from marketcap.models import DataError, positive
 
+EXCHANGES = {
+    "NMS": "XNAS",
+    "NGM": "XNAS",
+    "NCM": "XNAS",
+    "NYQ": "XNYS",
+    "ASE": "XASE",
+    "PCX": "ARCX",
+    "BTS": "BATS",
+}
+
 NO_HISTORY = "No daily history returned"
 ABSENT_DAY = "Target date absent from daily history"
 NULL_CLOSE = "Target date has null close"
@@ -14,7 +24,13 @@ BAD_METADATA = "Daily history metadata mismatch"
 
 
 def normalize_batch(
-    payload: dict, tickers: list[str], days: list[date], issues_by_date=None, *, expected_types=None
+    payload: dict,
+    tickers: list[str],
+    days: list[date],
+    issues_by_date=None,
+    *,
+    expected_types=None,
+    listings=None,
 ) -> tuple[dict, dict]:
     valid_days = {str(day) for day in days}
     values, errors = {}, {}
@@ -31,19 +47,26 @@ def normalize_batch(
                 raise DataError(NO_HISTORY)
             row = result[0]
             meta = row.get("meta") if isinstance(row, dict) else None
-            if (
-                not isinstance(meta, dict)
-                or meta.get("symbol") != ticker
-                or meta.get("currency") != "USD"
-                or meta.get("exchangeTimezoneName") != "America/New_York"
-                or meta.get("instrumentType") not in {"EQUITY", "ETF"}
-                or (
-                    expected_types is not None
-                    and meta.get("instrumentType") != expected_types.get(ticker)
-                )
-                or meta.get("dataGranularity") != "1d"
-            ):
+            if not isinstance(meta, dict):
                 raise DataError(BAD_METADATA)
+            if meta.get("symbol") != ticker:
+                raise DataError("symbol_mismatch")
+            if meta.get("currency") != "USD":
+                raise DataError("currency_mismatch")
+            if meta.get("exchangeTimezoneName") != "America/New_York":
+                raise DataError("timezone_mismatch")
+            if meta.get("dataGranularity") != "1d":
+                raise DataError("interval_mismatch")
+            kind = meta.get("instrumentType")
+            if kind not in {"EQUITY", "ETF"} or (
+                expected_types is not None and kind != expected_types.get(ticker)
+            ):
+                raise DataError("instrument_type_mismatch")
+            if (
+                listings is not None
+                and EXCHANGES.get(meta.get("exchangeName")) != listings[ticker]["exchange"]
+            ):
+                raise DataError("exchange_mismatch")
             timestamps = row.get("timestamp") or []
             closes = row.get("indicators", {}).get("quote", [{}])[0].get("close") or []
             if len(timestamps) != len(closes):

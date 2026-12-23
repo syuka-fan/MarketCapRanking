@@ -26,20 +26,11 @@ from yfinance.config import YfConfig
 
 from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
 from marketcap.continuity import RankingHeld, check_candidate
-from marketcap.daily_history import archived_batch_issues
+from marketcap.daily_history import EXCHANGES, archived_batch_issues, normalize_batch
 from marketcap.models import DataError, Settings, positive
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
 from marketcap.storage import Store, atomic_json
 
-EXCHANGES = {
-    "NMS": "XNAS",
-    "NGM": "XNAS",
-    "NCM": "XNAS",
-    "NYQ": "XNYS",
-    "ASE": "XASE",
-    "PCX": "ARCX",
-    "BTS": "BATS",
-}
 METHOD = "ticker_price_x_ticker_shares_outstanding_v2"
 
 
@@ -63,6 +54,10 @@ class UniverseChanged(DataError):
     """The listing set moved while a paginated batch was being read."""
 
 
+class ExchangeMismatch(UniverseChanged):
+    """The row is outside the requested exchange partition."""
+
+
 class DuplicateTicker(UniverseChanged):
     """Overlapping pages require a smaller discovery query."""
 
@@ -77,6 +72,10 @@ class RequestBudget:
         self.network_retries = settings.network_retries
         self.network_retry_limit = settings.max_network_retries_per_run
         self.network_retries_used = 0
+
+    def can_request(self):
+        retries = min(self.network_retries, self.network_retry_limit - self.network_retries_used)
+        return not self.stop_reason and self.calls + 1 + retries <= self.limit
 
     def acquire(self):
         if self.stop_reason:
@@ -290,6 +289,68 @@ def listing_shares(bundle, listings, captured):
     return matched, {t: reason for t, reason in rejected.items() if t not in matched}
 
 
+def listing_identity(listing):
+    return {key: listing[key] for key in ("exchange", "security_type", "listing_name")}
+
+
+def share_checkpoint(bundle, selected, listings, rejected):
+    rows = {}
+    for ticker, quote in selected.items():
+        listing = listings[ticker]
+        if (
+            ticker in rejected
+            or quote.get("currency") != "USD"
+            or EXCHANGES.get(quote.get("exchange")) != listing["exchange"]
+            or quote.get("quoteType") != ("ETF" if listing["security_type"] == "ETF" else "EQUITY")
+            or quote.get("corporateActions")
+        ):
+            continue
+        try:
+            amount = positive(quote.get("sharesOutstanding"), "shares")
+        except DataError:
+            continue
+        rows[ticker] = {
+            **listing_identity(listing),
+            "sharesOutstanding": str(amount),
+            "shares_source": quote["shares_source"],
+            "shares_captured_at": quote["shares_captured_at"],
+        }
+    return {"captured_at": bundle["captured_at"], "rows": rows}
+
+
+def reuse_share_evidence(bundle, listings, selected, rejected, previous):
+    captured = datetime.fromisoformat(bundle["captured_at"])
+    if not same_capture_session(previous.get("captured_at"), captured) or regular_session_open(
+        captured
+    ):
+        return {}
+    recovered = {}
+    for ticker, row in previous["rows"].items():
+        current = selected.get(ticker)
+        if not current or current.get("sharesOutstanding") is not None or ticker in rejected:
+            continue
+        listing = listings[ticker]
+        if (
+            listing_identity(row) != listing_identity(listing)
+            or current.get("currency") != "USD"
+            or current.get("quoteType")
+            != ("ETF" if listing["security_type"] == "ETF" else "EQUITY")
+            or EXCHANGES.get(current.get("exchange")) != listing["exchange"]
+            or current.get("corporateActions")
+            or row.get("shares_source") not in {"TradingView", "Yahoo Finance"}
+            or not same_capture_session(
+                row.get("shares_captured_at"), datetime.fromisoformat(previous["captured_at"])
+            )
+        ):
+            continue
+        try:
+            positive(row.get("sharesOutstanding"), "shares")
+        except DataError:
+            continue
+        recovered[ticker] = row
+    return recovered
+
+
 def select_universe(bundle: dict, settings: Settings) -> tuple[dict, dict, dict]:
     quotes, listings, coverage, _ = _select_universe(bundle, settings)
     return quotes, listings, coverage
@@ -337,7 +398,15 @@ def _select_universe(bundle: dict, settings: Settings):
                 if valid_times[stamp] and matches_listing
                 else None,
             }
+    reused = reuse_share_evidence(
+        bundle, listings, selected, rejected, bundle.get("previous_shares", {})
+    )
+    for ticker, row in reused.items():
+        selected[ticker].update(
+            {key: row[key] for key in ("sharesOutstanding", "shares_source", "shares_captured_at")}
+        )
     coverage = {
+        "reused_shares": sorted(reused),
         "screened_tickers": len(quotes),
         "directory_eligible": len(eligible),
         "quoted_eligible": len(selected),
@@ -360,6 +429,14 @@ def coverage_by_type(listings: dict, valid: dict, settings: Settings) -> dict:
     }
 
 
+def validate_listing(quote, listing):
+    ticker = listing["ticker"]
+    if quote.get("quoteType") != ("ETF" if listing["security_type"] == "ETF" else "EQUITY"):
+        raise DataError(f"{ticker}: instrument_type_mismatch")
+    if quote.get("exchange") and EXCHANGES.get(quote["exchange"]) != listing["exchange"]:
+        raise DataError(f"{ticker}: exchange_mismatch")
+
+
 def validate_closed_quote(
     quote: dict, day: date, now: datetime, daily_close: dict | None = None, *, dated_only=False
 ) -> None:
@@ -375,7 +452,8 @@ def validate_closed_quote(
         raise DataError(f"{symbol}: regular-market quote does not match the target closing date")
     if daily_close is not None:
         if (
-            latest_completed(now) != day
+            daily_close.get("instrument_type", quote["quoteType"]) != quote["quoteType"]
+            or latest_completed(now) != day
             or regular_session_open(now)
             or daily_close.get("trade_date") != str(day)
             or daily_close.get("ticker") != symbol
@@ -442,6 +520,8 @@ class YahooProvider:
         self.captured_universe = None
         self.captured_closes = None
         self.force_live_day = None
+        self.screener_issues = []
+        self.follow_up = None
 
     @property
     def requests_made(self):
@@ -641,8 +721,29 @@ class YahooProvider:
                 if not isinstance(symbol, str) or not symbol.strip():
                     raise DataError(f"Missing Yahoo {screener} ticker at offset {len(quotes)}")
                 if exchange and row.get("exchange") != exchange:
-                    raise DataError(f"{symbol}: unexpected exchange in {exchange} partition")
+                    self.screener_issues.append(
+                        {
+                            "expected_exchange": exchange,
+                            "row": dict(row),
+                            "offset": len(quotes),
+                            "screener": screener,
+                            "captured_at": page_time,
+                        }
+                    )
+                    raise ExchangeMismatch(
+                        f"{symbol}: unexpected exchange {row.get('exchange')} "
+                        f"in {exchange} partition"
+                    )
                 if symbol in seen:
+                    self.screener_issues.append(
+                        {
+                            "duplicate": symbol,
+                            "offset": len(quotes),
+                            "screener": screener,
+                            "expected_exchange": exchange,
+                            "captured_at": page_time,
+                        }
+                    )
                     raise DuplicateTicker(
                         f"Duplicate Yahoo {screener} ticker {symbol} at page offset {len(quotes)}"
                     )
@@ -653,15 +754,72 @@ class YahooProvider:
             raise UniverseChanged(f"Yahoo {screener} returned {len(quotes)}/{expected} rows")
         return {"reported_total": expected, "reported_totals": reported_totals, "quotes": quotes}
 
+    def _validate_follow_up(self, bundle, selected, listings, prices):
+        day = bundle["trade_date"]
+        target = date.fromisoformat(day)
+        verified = datetime.fromisoformat(bundle["closing_prices"]["verified_at"])
+        directory = self.root / "close-requests" / f"{day}_{day}" / "follow-up"
+        cached = {}
+        types = {
+            t: "ETF" if row["security_type"] == "ETF" else "EQUITY" for t, row in listings.items()
+        }
+        for ticker, row in bundle["subsequent_prices"].items():
+            proof = bundle["later_closes"][ticker]
+            key = proof["request"]
+            if not re.fullmatch("[a-f0-9]{64}", key):
+                raise DataError("Invalid daily history revision")
+            if key not in cached:
+                raw = (directory / f"{key}.json").read_bytes()
+                if hashlib.sha256(raw).hexdigest() != key:
+                    raise DataError("Daily history revision mismatch")
+                request = json.loads(raw)
+                stamp = datetime.fromisoformat(request["fetched_at"])
+                if stamp <= verified or (
+                    latest_completed(stamp) <= target and not regular_session_open(stamp)
+                ):
+                    raise DataError("Daily confirmation predates the next session")
+                bars, _ = normalize_batch(
+                    request["payload"],
+                    request["tickers"],
+                    [target],
+                    expected_types=types,
+                    listings=listings,
+                )
+                cached[key] = request["fetched_at"], bars
+            fetched, bars = cached[key]
+            original = positive(selected[ticker]["regularMarketPrice"], "original price")
+            if (
+                ticker in prices
+                or proof["fetched_at"] != fetched
+                or ticker not in bars
+                or row["close"] != bars[ticker][day]
+                or selected[ticker].get("corporateActions")
+                or abs(Decimal(row["close"]) - original) > Decimal("0.005")
+            ):
+                raise DataError(f"{ticker}: daily confirmation conflicts with original capture")
+            prices[ticker] = row
+
     def _load(self, day: str):
         if self.current_day == day:
             return
         path = self.root / "bundles" / f"{day}.json"
-        bundle = (
-            json.loads(path.read_text())
-            if path.exists() and self.force_live_day != day
-            else self.fetch_bundle(day)
-        )
+        store = Store(self.root)
+        live = self.force_live_day == day
+        candidate = None if live else store.load_candidate(day)
+        if self.follow_up and self.follow_up["trade_date"] == day:
+            if self.follow_up["revision"] != store.load_holds().get(day, {}).get(
+                "candidate_revision"
+            ):
+                raise DataError("Held candidate changed during daily history lookup")
+            bundle = self.follow_up["bundle"]
+            live = True
+        elif candidate:
+            bundle = candidate["bundle"]
+        elif path.exists() and not live:
+            bundle = json.loads(path.read_text())
+        else:
+            bundle = self.fetch_bundle(day)
+            live = True
         if bundle.get("trade_date") != day:
             raise DataError("Archived Yahoo bundle date mismatch")
         selected, listings, self.coverage, shares = _select_universe(bundle, self.settings)
@@ -688,12 +846,20 @@ class YahooProvider:
             closing_prices = {row["ticker"]: row for row in evidence["prices"]}
             if len(closing_prices) != len(evidence["prices"]):
                 raise DataError("Duplicate ticker in closing price evidence")
+        if bundle.get("subsequent_prices"):
+            self._validate_follow_up(bundle, selected, listings, closing_prices)
         excluded = []
         validated = {}
         for ticker, quote in selected.items():
             try:
+                listing = listings[ticker]
+                validate_listing(quote, listing)
                 daily_close = closing_prices.get(ticker)
                 if daily_close is not None:
+                    if "listing" in daily_close and daily_close["listing"] != listing_identity(
+                        listing
+                    ):
+                        raise DataError(f"{ticker}: daily close listing mismatch")
                     quote = {
                         **quote,
                         "regularMarketPrice": daily_close["close"],
@@ -764,15 +930,23 @@ class YahooProvider:
                 }
             self.coverage["history_by_ticker"] = diagnostics
         close_status = self.root / "close-status.json"
-        if close_status.exists():
+        if candidate and "history_errors" in candidate["coverage"]:
+            self.coverage["history_errors"] = candidate["coverage"]["history_errors"]
+        elif close_status.exists():
             report = json.loads(close_status.read_text())
             if report.get("universe_captured_at") == bundle["captured_at"]:
                 self.coverage["history_errors"] = report.get("failed_tickers", {})
+        if later := bundle.get("later_closes"):
+            self.coverage["later_closes"] = sorted(later)
+            for ticker in later:
+                self.coverage.get("history_errors", {}).pop(ticker, None)
         try:
             check_candidate(Store(self.root), day, set(validated), self.coverage, self.settings)
-        except RankingHeld:
-            if not (self.root / "snapshots" / day / "current.json").exists():
-                atomic_json(path, bundle)
+        except RankingHeld as exc:
+            if live or candidate:
+                # Keep the dated input independent from the published snapshot.
+                revision = store.save_candidate(day, bundle, self.coverage)
+                exc.comparison = {**exc.comparison, "candidate_revision": revision}
             raise
         if any(check["shortfall"] for check in checks.values()):
             detail = ", ".join(

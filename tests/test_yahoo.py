@@ -389,3 +389,22 @@ def test_rejects_inconsistent_equity_exchange_partitions(tmp_path, settings, mon
         }[invalid],
     ):
         provider._stable_universe(require_closed=True)
+
+
+def test_partition_exchange_mismatch_retries_and_records_original_row(
+    tmp_path, settings, monkeypatch
+):
+    provider = YahooProvider(replace(settings, max_retries=1), tmp_path)
+    exchanges = iter(["PNK", "NGM"])
+    monkeypatch.setattr(
+        provider,
+        "screen",
+        lambda *args, **kw: {"total": 1, "quotes": [quote("ENGY", exchange=next(exchanges))]},
+    )
+    monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
+    result = provider._retry_pages(True, False, "NGM")
+    assert result["quotes"][0]["exchange"] == "NGM"
+    issue = provider.screener_issues[0]
+    assert issue["expected_exchange"] == "NGM"
+    assert issue["row"]["exchange"] == "PNK"
+    assert issue["row"]["symbol"] == "ENGY"

@@ -44,7 +44,15 @@ export interface Index {
     expected_trade_date?: string;
     held_date?: string;
     unresolved_holds?: string[];
-    continuity?: { missing: Record<string, string>; missing_top: string[]; eligible_missing: number | null; reason?: string };
+    continuity?: {
+      missing: Record<string, string>;
+      missing_top: string[];
+      eligible_missing: number | null;
+      eligible_prior?: number;
+      hold_missing_ratio?: number;
+      required_recoveries?: number;
+      reason?: string;
+    };
     latest_trade_date: string | null;
   };
 }
