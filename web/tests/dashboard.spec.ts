@@ -113,3 +113,20 @@ test('held date, selected date omissions and returning tickers are distinguishab
   await page.locator('#date').selectOption('2026-09-29');
   await expect(page.locator('#omissions')).toBeHidden();
 });
+
+test('switches confirmed and provisional views while an older close is held', async ({ page }) => {
+  const fixture = createMarketFixture();
+  const dates = fixture.index.dates;
+  const closed = dates.slice(0, -1);
+  Object.assign(fixture.index, { closed_dates: closed, provisional_date: dates.at(-1), confirmed_file: 'confirmed-rankings.csv' });
+  Object.assign(fixture.index.status, { held_date: '2026-09-29', continuity: { missing: { ABC: 'late_quote', XYZ: 'left_directory' }, missing_top: [], eligible_missing: 1 } });
+  await mockMarket(page, fixture);
+  await page.goto('/');
+  await expect(page.locator('#intraday')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#held-omissions summary')).toContainText('누락 1개');
+  await page.locator('#confirmed').click();
+  await expect(page.locator('#price-heading')).toHaveText('본장 종가');
+  await expect(page.locator('#download')).toHaveAttribute('href', './data/confirmed-rankings.csv');
+  await page.locator('#intraday').click();
+  await expect(page.locator('#download')).toHaveAttribute('href', './data/latest-rankings.csv');
+});

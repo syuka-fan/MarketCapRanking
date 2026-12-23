@@ -201,6 +201,15 @@ def verify(
     if provisional:
         assert all(r["is_final_close"] == "False" for r in rankings + prices)
         assert "price" in prices[0] and "close" not in prices[0], "Misleading provisional CSV"
+    if index.get("confirmed_file"):
+        assert provisional and closed and provisional > closed[-1]
+        assert index["confirmed_file"] == "confirmed-rankings.csv"
+        assert hashes.get("confirmed-rankings.csv"), "Missing confirmed CSV checksum"
+        confirmed = list(csv.DictReader(io.StringIO(read("confirmed-rankings.csv"))))
+        assert confirmed and all(row["trade_date"] == closed[-1] for row in confirmed)
+        assert len({row["ticker"] for row in confirmed}) == len(confirmed)
+        if index.get("status", {}).get("held_date"):
+            assert index["coverage"].get("continuity_passed"), "Unchecked provisional ranking"
     price_dates = index.get("price_dates", [])
     closing_rows = 0
     if price_dates:

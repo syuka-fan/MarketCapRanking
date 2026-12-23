@@ -1,4 +1,4 @@
-export interface Price { ticker: string; close: number; quote_date?: string }
+export interface Price { ticker: string; close: number; quote_date?: string; quoted_at?: string; carried?: string | null }
 export interface Point { rank: number; market_cap_usd: number; prices: Price[] }
 export interface Instrument { id: string; name: string; tickers: string[]; history_file: string }
 export interface Row extends Point {
@@ -17,7 +17,8 @@ export interface Index {
   closed_dates?: string[];
   price_dates?: string[];
   close_history_file?: string | null;
-  close_status?: { state?: string; missing_counts_by_date?: Record<string, number> };
+  close_status?: { state?: string; price_conflicts?: Record<string, string[]>; missing_counts_by_date?: Record<string, number> };
+  confirmed_file?: string | null;
   provisional_date?: string | null;
   provisional_at?: string | null;
   axis_dates: string[];
@@ -31,6 +32,7 @@ export interface Index {
     quoted_eligible: number;
     rankable_tickers?: number;
     unquoted_tickers: string[];
+    carried_intraday?: Record<string, string>;
     stale_quote_tickers?: string[];
     excluded_quotes?: { ticker: string; reason: string }[];
     by_type?: Record<string, { eligible: number; ranked: number }>;

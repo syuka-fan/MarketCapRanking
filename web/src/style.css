@@ -96,3 +96,7 @@ tbody tr:last-child td { border-bottom: 0; }tbody tr:hover { background: #152332
 :is(#omissions, #held-omissions) { margin-block: 1rem; }
 :is(#omissions, #held-omissions) summary { cursor: pointer; }
 :is(#omissions, #held-omissions) p { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.6; }
+
+#session-switch { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:18px; }
+#session-switch button { color:#b4c6d8; border:1px solid var(--border); border-radius:8px; padding:9px 14px; background:#0e1723; font-size:13px; }
+#session-switch button[aria-pressed="true"] { border-color:#82ecc3; background:#14332f; color:#82ecc3; }

@@ -38,6 +38,10 @@ $('app').innerHTML = `
       <div><div class="eyebrow">매일 기록하는 시장의 순서</div><h1>종목의 가치,<br class="mobile-break"> 순위의 변화.</h1><p class="hero-copy">미국 본장 종가로 살펴보는 종목 시가총액과 일별 순위 기록</p></div>
       <div class="asof"><span class="label">미국 기준 거래일</span><strong id="asof-date">—</strong><span id="updated-at">데이터를 불러오는 중입니다</span></div>
     </section>
+    <div id="session-switch" role="group" aria-label="순위 기준 선택" hidden>
+      <button id="confirmed" type="button" aria-pressed="false">최근 확정 순위</button>
+      <button id="intraday" type="button" aria-pressed="false">장중 잠정 순위</button>
+    </div>
     <section class="stats" aria-label="시장 요약">
       <div><span class="label">기록된 종목</span><strong id="stat-companies">—</strong><small>티커별 독립 순위</small></div>
       <div><span class="label">대상 종목 시가총액 합계</span><strong id="stat-cap">—</strong><small id="price-basis">USD · 본장 종가 기준</small></div>
@@ -113,7 +117,7 @@ function renderTable() {
     <tr class="${selected.has(r.instrument_id) ? 'is-selected' : ''}">
       <td class="rank">${r.rank.toString().padStart(2, '0')}</td>
       <td><div class="company-cell"><span class="avatar" style="--company-color:${color(r.instrument_id)}">${escape(r.company_name.slice(0, 1))}</span><span><strong>${escape(r.company_name)}</strong><span class="tickers">${escape(r.ticker)} · ${r.security_type === 'CS' ? '보통주' : escape(r.security_type)}</span></span></div></td>
-      <td class="numeric prices">${r.prices.map(p => `<div>${r.prices.length > 1 ? `<small>${escape(p.ticker)}</small> ` : ''}${usd.format(p.close)}${p.quote_date && p.quote_date !== displayedDate ? ` <small>(${escape(p.quote_date)} 최종 체결)</small>` : ''}</div>`).join('')}</td>
+      <td class="numeric prices">${r.prices.map(p => `<div>${r.prices.length > 1 ? `<small>${escape(p.ticker)}</small> ` : ''}${usd.format(p.close)}${p.carried ? ` <small>${p.carried === 'quote' ? '이전 시세' : '이전 발행수'}</small>` : ''}${p.quoted_at ? ` <small>${escape(new Date(p.quoted_at).toLocaleTimeString('ko-KR', { timeZone: 'America/New_York', hour12: false }))} ET</small>` : ''}${p.quote_date && p.quote_date !== displayedDate ? ` <small>(${escape(p.quote_date)} 최종 체결)</small>` : ''}</div>`).join('')}</td>
       <td class="numeric market-cap" title="${usd.format(r.market_cap_usd)} · 발행수 ${number.format(Number(r.shares_outstanding))} · ${escape(r.shares_source)}">${cap(r.market_cap_usd)}</td><td class="numeric">${change(r)}</td>
       <td><button class="compare ${selected.has(r.instrument_id) ? 'active' : ''}" data-company="${escape(r.instrument_id)}" aria-label="${escape(r.company_name)} (${escape(r.ticker)}) 비교" aria-pressed="${selected.has(r.instrument_id)}">${selected.has(r.instrument_id) ? '✓' : '+'}</button></td>
     </tr>`).join('') || '<tr><td colspan="6" class="empty-cell">검색 결과가 없습니다.</td></tr>';
@@ -184,7 +188,7 @@ async function renderChart() {
 }
 
 const reasonNames: Record<string, string> = {
-  wrong_date: '거래일 불일치', late_quote: '마감 시각 초과', invalid_shares: '발행주식 수 오류',
+  price_conflict: '종가 불일치', wrong_date: '거래일 불일치', late_quote: '마감 시각 초과', invalid_shares: '발행주식 수 오류',
   instrument_type_mismatch: '상품 유형 불일치', exchange_mismatch: '거래소 불일치',
   missing_name: '종목명 누락', unquoted: '시세 미수신', left_directory: '대상 명부에서 제외', other: '기타 검증 실패',
 };
@@ -213,6 +217,17 @@ async function loadDay(resetSelection = false) {
     displayedDate = day;
     showOmissions('omissions', day + ' 순위 제외', result.omissions ?? {});
     const provisional = day === index.provisional_date;
+    $('intraday').setAttribute('aria-pressed', String(provisional));
+    $('confirmed').setAttribute('aria-pressed', String(day === index.closed_dates?.at(-1)));
+    if (index.confirmed_file && index.provisional_date) {
+      const link = $<HTMLAnchorElement>('download');
+      link.hidden = !provisional && day !== index.closed_dates?.at(-1);
+      link.download = provisional ? 'latest-rankings.csv' : 'confirmed-rankings.csv';
+      link.href = './data/' + link.download;
+      link.textContent = provisional ? '장중·잠정 순위 CSV ↗' : '확정 순위 CSV ↗';
+      const stamp = provisional ? index.provisional_at : index.status.last_success_at;
+      $('updated-at').textContent = stamp ? new Date(stamp).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' }) + ' KST 수집' : '';
+    }
     const coverage = result.coverage ?? (day === index.dates.at(-1) ? index.coverage : undefined);
     const dayMessages = [];
     if (coverage?.directory_eligible) {
@@ -220,7 +235,9 @@ async function loadDay(resetSelection = false) {
       if (coverage.by_type) dayMessages.push(Object.entries(coverage.by_type).map(([kind, value]) =>
         (kind === 'CS' ? '보통주' : kind) + ' ' + number.format(value.ranked) + '개').join(' · '));
       if (coverage.is_partial) dayMessages.push('일부 종목의 가격 또는 발행주식 수를 확인하지 못했습니다.');
-      if (coverage.stale_quote_tickers?.length) dayMessages.push('당일 체결이 없는 ' + number.format(coverage.stale_quote_tickers.length) + '개 종목은 마지막 체결일을 표시합니다.');
+      const carried = Object.keys(coverage.carried_intraday ?? {}).length;
+      if (carried) dayMessages.push(`같은 장의 이전 수집값을 사용한 ${number.format(carried)}개 종목은 표에 구분해 표시합니다.`);
+      if (coverage.stale_quote_tickers?.length) dayMessages.push('이전 날짜 시세를 사용한 ' + number.format(coverage.stale_quote_tickers.length) + '개 종목은 마지막 체결일을 표시합니다.');
     }
     dayNotice = dayMessages.join(' ');
     $('price-heading').textContent = provisional ? '장중 가격 (잠정)' : '본장 종가';
@@ -294,6 +311,13 @@ async function boot() {
     $<HTMLSelectElement>('date').innerHTML = [...index.dates].reverse().map(d => `<option value="${escape(d)}">${escape(d)}${d === index.provisional_date ? ' · 장중·잠정' : ''}</option>`).join('');
     for (const id of ['date', 'search', 'top', 'period']) ($<HTMLInputElement>(id)).disabled = false;
     const closedDates = index.closed_dates ?? index.dates;
+    if (index.provisional_date && closedDates.length) {
+      $('session-switch').hidden = false;
+      for (const [id, label, day] of [['confirmed', '최근 확정', closedDates.at(-1)!], ['intraday', '장중 잠정', index.provisional_date]]) {
+        $(id).textContent = label + ' · ' + day;
+        $(id).onclick = () => { $<HTMLSelectElement>('date').value = day; void loadDay(); };
+      }
+    }
     $('stat-days').textContent = number.format(closedDates.length);
     $('history-range').textContent = closedDates.length ? `${closedDates[0]} — ${closedDates.at(-1)}` : priceDates.length ? `종가 ${priceDates.length}거래일 별도 보관 · 순위 원본 확인 대기` : '첫 장 마감 후 종가 기록 시작';
     const collectedAt = index.provisional_at ?? index.status.last_success_at;
@@ -305,6 +329,8 @@ async function boot() {
     $('source').textContent = `${index.is_demo ? 'FICTIONAL DEMO' : 'YAHOO · TRADINGVIEW · KIS 명부'} · USD`;
     const messages = [];
     if (index.is_demo) messages.push('데모 미리보기 — 가상 종목과 합성 데이터입니다. 실제 주가·시가총액이 아닙니다.');
+    if (Object.values(index.close_status?.price_conflicts ?? {}).some(items => items.length))
+      messages.push('종가가 일치하지 않는 종목은 기존 검증값을 유지했습니다.');
     if (index.status.state === 'error') messages.push('최근 갱신에 실패하여 마지막 정상 데이터를 표시합니다.');
     if (index.close_status?.state === 'error') messages.push('최근 종가 수집에 실패하여 이전에 확인된 종가 이력을 유지합니다.');
     if (Object.values(index.close_status?.missing_counts_by_date ?? {}).some(count => count > 0)) messages.push('일부 종목·거래일의 종가가 제공되지 않아 종가 CSV에는 확인된 값만 포함합니다.');
@@ -322,7 +348,10 @@ async function boot() {
       if ((index.status.unresolved_holds?.length ?? 0) > 1)
         messages.push('미해결 보류 거래일 · ' + index.status.unresolved_holds!.join(', '));
       if (check.missing_top.length) messages.push('누락된 상위 종목 · ' + check.missing_top.join(', '));
-      showOmissions('held-omissions', index.status.held_date + ' 직전 확정 순위 대비 누락', check.missing);
+      const continuing = Object.entries(check.missing).filter(([, reason]) => reason !== 'left_directory');
+      const departed = Object.keys(check.missing).length - continuing.length;
+      if (departed) messages.push(`명부에서 제외된 ${departed}개 종목은 누락률 계산에서 제외했습니다.`);
+      showOmissions('held-omissions', index.status.held_date + ' 직전 확정 순위 대비 누락', Object.fromEntries(continuing));
     }
     if (index.status.expected_trade_date && latest < index.status.expected_trade_date)
       messages.push(`아직 ${index.status.expected_trade_date} 거래일 데이터가 준비되지 않았습니다.`);

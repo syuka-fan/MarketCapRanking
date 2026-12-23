@@ -45,7 +45,13 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     if status.get("held_date") and (
         not closed_dates or status["held_date"] >= str(closed_dates[-1])
     ):
-        provisional = None
+        if (
+            not provisional
+            or provisional["trade_date"] <= status["held_date"]
+            or provisional.get("is_final_close") is not False
+            or not provisional.get("coverage", {}).get("continuity_passed")
+        ):
+            provisional = None
     dates = closed_dates + ([date.fromisoformat(provisional["trade_date"])] if provisional else [])
     destination.mkdir(parents=True, exist_ok=True)
     price_dates = export_closes(root, destination)
@@ -68,6 +74,8 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             "processed_tickers",
             "counts_by_date",
             "error",
+            "unverified_quotes",
+            "price_conflicts",
         )
         if key in close_status
     }
@@ -141,7 +149,14 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
                 "coverage": {
                     k: v
                     for k, v in (snapshot.get("coverage") or {}).items()
-                    if k in {"directory_eligible", "by_type", "stale_quote_tickers", "is_partial"}
+                    if k
+                    in {
+                        "directory_eligible",
+                        "by_type",
+                        "stale_quote_tickers",
+                        "is_partial",
+                        "carried_intraday",
+                    }
                 },
             },
         )
@@ -168,6 +183,13 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
         "BATS": "Cboe BZX",
     }
     scope = " · ".join(exchange_names[e] for e in exchanges)
+    if provisional and closed_dates:
+        closed_dir = root / "snapshots" / str(closed_dates[-1])
+        pointer = json.loads((closed_dir / "current.json").read_text())
+        shutil.copyfile(
+            closed_dir / "revisions" / pointer["revision"] / "rankings.csv",
+            destination / "confirmed-rankings.csv",
+        )
     if provisional:
         for filename, source, columns in (
             (
@@ -218,6 +240,8 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     files = []
     if latest:
         files = [f"days/{dates[-1]}.json", "latest-prices.csv", "latest-rankings.csv"]
+        if provisional and closed_dates:
+            files.append("confirmed-rankings.csv")
         files.extend(
             f"instruments/{item['history_file']}" for item in list(instrument_index.values())[:10]
         )
@@ -246,6 +270,7 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             "close_history_sha256": close_history_hash,
             "close_status": close_summary,
             "provisional_date": provisional["trade_date"] if provisional else None,
+            "confirmed_file": "confirmed-rankings.csv" if provisional and closed_dates else None,
             "provisional_at": provisional["collected_at"] if provisional else None,
             "axis_dates": [str(d) for d in axis_dates],
             "status": status,
