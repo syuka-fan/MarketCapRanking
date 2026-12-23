@@ -95,8 +95,12 @@ jobs:
           echo "decision=$decision" >> "$GITHUB_OUTPUT"
           if [[ "$decision" == held ]]; then echo "::warning::Ranking held for quality checks"; fi
           if [[ "$decision" == error ]]; then exit 1; fi
-      - name: Preserve snapshots, pending requests and failure status
+      - name: Check immutable prices, evidence and ranking revisions
+        id: integrity
         if: always() && steps.prepare.outcome == 'success'
+        run: python scripts/verify_integrity.py .marketcap-data/ticker-v2
+      - name: Preserve snapshots, pending requests and failure status
+        if: always() && steps.integrity.outcome == 'success'
         run: python scripts/data_branch.py persist
       - name: Write run summary
         id: summary
@@ -137,16 +141,20 @@ jobs:
                       summary.write(f"- Reused prices: {status.get('reused_prices', 0)}, "
                                     f"reused share counts: {len(status.get('reused_shares', []))}, "
                                     f"batch recoveries: {status.get('batch_recovered', 0)}\n")
-                      if later := status.get('follow_up'):
+                      conflicts = sum(map(len, status.get('price_conflicts', {}).values()))
+                      summary.write(f"- Conflicting closes retained for review: {conflicts}\n"
+                                    f"- Unverified quotes kept separate: {status.get('unverified_quotes', 0)}\n")
+                      for later in status.get('follow_ups', {}).values():
                           summary.write(f"- Dated bars for {later['trade_date']}: "
                                         f"{later['recovered']} recovered of {later['attempted']} attempted, "
-                                        f"{len(later['conflicts'])} conflicting, {later['remaining']} pending\n")
+                                        f"{len(later['conflicts'])} conflicting, {later['unattempted']} not attempted, "
+                                        f"{later['unresolved']} unresolved, {later['excluded']} excluded\n")
                       reasons = Counter(reason for rows in status.get('batch_issues_by_date', {}).values()
                                         for reason in rows.values())
                       summary.write(f"- Daily batch issues: {dict(reasons)}\n"
                                     f"- Dated chart outcomes: {dict(chart)}\n"
                                     f"- HTTP requests: {status.get('api_requests', 0)}/{budget}\n")
-                  elif provisional := status.get('provisional_trade_date'):
+                  elif status.get('state')=='provisional' and (provisional := status.get('provisional_trade_date')):
                       target = f'{provisional} (provisional)'
                       if status.get('state') == 'provisional':
                           live = status['coverage']
@@ -186,6 +194,11 @@ jobs:
                       summary.write(f"- {path.stem} {name} ({outcome}): {n}/{total} ({n/total:.2%}), "
                                     f"minimum {check['minimum']:.2%}, "
                                     f"shortfall {check['shortfall']}\n")
+              holds = root / "holds.json"
+              if holds.exists():
+                  for label, decision in json.loads(holds.read_text()).items():
+                      summary.write(f"- Unresolved ranking {label}, missing {decision.get('eligible_missing')}, "
+                                    f"minimum recoveries {decision.get('required_recoveries')}\n")
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print(f'ranking_state={ranking_state}', file=output)
               if target:
