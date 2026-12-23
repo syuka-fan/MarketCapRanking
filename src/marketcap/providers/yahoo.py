@@ -25,6 +25,7 @@ from curl_cffi.requests.exceptions import ConnectionError, SSLError, Timeout
 from yfinance.config import YfConfig
 
 from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
+from marketcap.continuity import RankingHeld, check_candidate
 from marketcap.models import DataError, Settings, positive
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
 from marketcap.storage import Store, atomic_json
@@ -52,6 +53,7 @@ def ticker_capitalization(quote: dict) -> dict:
         "market_cap_usd": str(amount),
         "shares_outstanding": str(shares),
         "method": METHOD,
+        "shares_captured_at": quote.get("shares_captured_at"),
         "shares_source": quote.get("shares_source", "Yahoo Finance"),
     }
 
@@ -221,7 +223,74 @@ def issuer_name(quote: dict) -> str:
     return name
 
 
+# TradingView uses AMEX for Arca ETFs (e.g. AMEX:AAA) in the archived US screener.
+SHARE_EXCHANGES = {"XNAS": "NASDAQ", "XNYS": "NYSE", "BATS": "CBOE", "XASE": "AMEX", "ARCX": "AMEX"}
+
+
+def same_capture_session(stamp, captured):
+    if not stamp:
+        return False
+    try:
+        measured = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return False
+    return (
+        measured.tzinfo is not None
+        and measured <= captured
+        and latest_completed(measured) == latest_completed(captured)
+        and regular_session_open(measured) == regular_session_open(captured)
+    )
+
+
+def listing_shares(bundle, listings, captured):
+    matched, rejected = {}, {}
+    ambiguous = set()
+    for key, read_units in (("etf_shares", etf_units), ("stock_shares", stock_units)):
+        if key not in bundle:
+            continue
+        table = bundle[key]
+        units = read_units(table, qualified=True)
+        stamp = table.get("captured_at")
+        same_session = same_capture_session(stamp, captured)
+        for row in table["data"]:
+            symbol, kind, _, _, currency, exchange = row["d"]
+            ticker = symbol.replace(".", "-")
+            if ticker not in listings or ticker in ambiguous:
+                continue
+            listing = listings[ticker]
+            expected_kind = {"ETF": "fund", "ADR": "dr", "CS": "stock"}[listing["security_type"]]
+            if row["s"] not in units:
+                rejected[ticker] = "invalid share units, type or currency"
+            elif not same_session:
+                rejected[ticker] = "share capture time mismatch"
+            elif (
+                kind != expected_kind
+                or currency != "USD"
+                or (key == "etf_shares") != (kind == "fund")
+                or (listing["exchange"] == "ARCX" and kind != "fund")
+                or SHARE_EXCHANGES.get(listing["exchange"]) != exchange
+                or row["s"] != f"{exchange}:{symbol}"
+            ):
+                rejected[ticker] = "share listing mismatch"
+            elif ticker in matched:
+                ambiguous.add(ticker)
+                del matched[ticker]
+                rejected[ticker] = "ambiguous qualified share rows"
+            else:
+                matched[ticker] = {
+                    "sharesOutstanding": units[row["s"]],
+                    "shares_source": "TradingView",
+                    "shares_captured_at": stamp,
+                }
+    return matched, {t: reason for t, reason in rejected.items() if t not in matched}
+
+
 def select_universe(bundle: dict, settings: Settings) -> tuple[dict, dict, dict]:
+    quotes, listings, coverage, _ = _select_universe(bundle, settings)
+    return quotes, listings, coverage
+
+
+def _select_universe(bundle: dict, settings: Settings):
     reference = {}
     for directory in bundle.get("kis_directories", {}).values():
         reference.update(kis_rows(directory))
@@ -239,30 +308,38 @@ def select_universe(bundle: dict, settings: Settings) -> tuple[dict, dict, dict]
         and listing["security_type"] in settings.security_types
     }
     selected = {ticker: quote for ticker, quote in quotes.items() if ticker in eligible}
-    units = etf_units(bundle["etf_shares"]) if "etf_shares" in bundle else {}
-    stocks = stock_units(bundle["stock_shares"]) if "stock_shares" in bundle else {}
-    units = {
-        ticker: value
-        for ticker, value in {**stocks, **units}.items()
-        if ticker in listings
-        and (
-            (listings[ticker]["security_type"] == "ETF" and ticker in units)
-            or (listings[ticker]["security_type"] != "ETF" and ticker in stocks)
-        )
-    }
-    selected = {
-        ticker: {**quote, "sharesOutstanding": units[ticker], "shares_source": "TradingView"}
-        if ticker in units
-        else quote
-        for ticker, quote in selected.items()
-    }
+    captured = datetime.fromisoformat(bundle["captured_at"])
+    if captured.tzinfo is None:
+        raise DataError("Universe capture time must include a timezone")
+    shares, rejected = listing_shares(bundle, listings, captured)
+    valid_times = {}
+    for ticker, quote in selected.items():
+        if ticker in shares:
+            selected[ticker] = {**quote, **shares[ticker]}
+        else:
+            stamp = quote.get("shares_captured_at", bundle["captured_at"])
+            if stamp not in valid_times:
+                valid_times[stamp] = same_capture_session(stamp, captured)
+            quote_exchange = quote.get("exchange")
+            matches_listing = (
+                not quote_exchange or EXCHANGES.get(quote_exchange) == listings[ticker]["exchange"]
+            ) and (quote.get("quoteType") == "ETF") == (listings[ticker]["security_type"] == "ETF")
+            selected[ticker] = {
+                **quote,
+                "shares_source": "Yahoo Finance",
+                "shares_captured_at": stamp,
+                "sharesOutstanding": quote.get("sharesOutstanding")
+                if valid_times[stamp] and matches_listing
+                else None,
+            }
     coverage = {
         "screened_tickers": len(quotes),
         "directory_eligible": len(eligible),
         "quoted_eligible": len(selected),
         "unquoted_tickers": sorted(eligible - selected.keys()),
     }
-    return selected, listings, coverage
+    coverage["rejected_share_evidence"] = rejected
+    return selected, listings, coverage, shares
 
 
 def coverage_by_type(listings: dict, valid: dict, settings: Settings) -> dict:
@@ -320,61 +397,26 @@ def validate_closed_quote(
     ticker_capitalization(quote)
 
 
-def supplement_missing_closes(bundle, listings, missing, prices, captured, day):
-    """Pair exact listings with this capture's dated price and share evidence."""
+def supplement_missing_closes(shares, listings, missing, prices, captured, day):
     recovered = {}
-    exchanges = {"XNAS": "NASDAQ", "XNYS": "NYSE", "BATS": "CBOE", "XASE": "AMEX"}
-    for key, read_units in (("etf_shares", etf_units), ("stock_shares", stock_units)):
-        table = bundle.get(key, {})
-        if not table.get("captured_at"):
+    for ticker in missing & prices.keys() & shares.keys():
+        listing = listings[ticker]
+        price = prices[ticker]
+        quote = {
+            "symbol": ticker,
+            "longName": listing["listing_name"],
+            "quoteType": "ETF" if listing["security_type"] == "ETF" else "EQUITY",
+            "currency": price["currency"],
+            "regularMarketPrice": price["close"],
+            "closing_price_basis": price["price_basis"],
+            **shares[ticker],
+        }
+        try:
+            validate_closed_quote(quote, day, captured, price, dated_only=True)
+            issuer_name(quote)
+        except DataError:
             continue
-        measured = datetime.fromisoformat(table["captured_at"])
-        if (
-            measured.tzinfo is None
-            or measured > captured
-            or latest_completed(measured) != day
-            or regular_session_open(measured)
-        ):
-            continue
-        candidates = missing & prices.keys()
-        matched = []
-        for row in table["data"]:
-            ticker, kind, _, _, _, exchange = row["d"]
-            if ticker not in candidates:
-                continue
-            listing = listings[ticker]
-            expected_kind = {"ETF": "fund", "ADR": "dr", "CS": "stock"}[listing["security_type"]]
-            if (
-                kind == expected_kind
-                and (key == "etf_shares") == (kind == "fund")
-                and exchanges.get(listing["exchange"]) == exchange
-                and row["s"] == f"{exchange}:{ticker}"
-            ):
-                matched.append(row)
-        if not matched:
-            continue
-        # select_universe already validated the full tables. Read quantities only
-        # from the exact exchange-qualified rows selected for recovery.
-        units = read_units({**table, "totalCount": len(matched), "data": matched})
-        for ticker, shares in units.items():
-            listing = listings[ticker]
-            price = prices[ticker]
-            quote = {
-                "symbol": ticker,
-                "longName": listing["listing_name"],
-                "quoteType": "ETF" if listing["security_type"] == "ETF" else "EQUITY",
-                "currency": price["currency"],
-                "regularMarketPrice": price["close"],
-                "closing_price_basis": price["price_basis"],
-                "sharesOutstanding": shares,
-                "shares_source": "TradingView",
-            }
-            try:
-                validate_closed_quote(quote, day, captured, price, dated_only=True)
-                issuer_name(quote)
-            except DataError:
-                continue
-            recovered[ticker] = quote
+        recovered[ticker] = quote
     return recovered
 
 
@@ -531,7 +573,9 @@ class YahooProvider:
             liquid = next((q for q in page if q.get("marketState") == "REGULAR"), None)
             if require_closed and liquid:
                 raise DataError("US regular session is open; collect after close, before next open")
+            page_time = datetime.now(UTC).isoformat()
             for row in page:
+                row["shares_captured_at"] = page_time
                 symbol = row.get("symbol")
                 if not isinstance(symbol, str) or not symbol.strip():
                     raise DataError(f"Missing Yahoo {screener} ticker at offset {len(quotes)}")
@@ -567,8 +611,10 @@ class YahooProvider:
         )
         if bundle.get("trade_date") != day:
             raise DataError("Archived Yahoo bundle date mismatch")
-        selected, listings, self.coverage = select_universe(bundle, self.settings)
+        selected, listings, self.coverage, shares = _select_universe(bundle, self.settings)
         captured = datetime.fromisoformat(bundle["captured_at"])
+        if latest_completed(captured) != date.fromisoformat(day) or regular_session_open(captured):
+            raise DataError("Universe does not match the closing share capture")
         closing_prices = {}
         evidence = bundle.get("closing_prices")
         if evidence is not None:
@@ -610,10 +656,10 @@ class YahooProvider:
         if not total:
             raise DataError(f"{day}: no eligible directory tickers")
         quoted = self.coverage["quoted_eligible"]
-        if closing_prices and quoted / total < self.settings.minimum_quote_coverage:
+        if closing_prices and self.coverage["unquoted_tickers"]:
             missing = set(self.coverage["unquoted_tickers"])
             recovered = supplement_missing_closes(
-                bundle, listings, missing, closing_prices, captured, date.fromisoformat(day)
+                shares, listings, missing, closing_prices, captured, date.fromisoformat(day)
             )
             validated.update(recovered)
             self.coverage["screener_quoted_eligible"] = quoted
@@ -644,7 +690,17 @@ class YahooProvider:
                 "shortfall": max(0, required - count),
             }
         self.coverage["checks"] = checks
-        atomic_json(self.root / "coverage" / f"{day}.json", self.coverage)
+        close_status = self.root / "close-status.json"
+        if close_status.exists():
+            report = json.loads(close_status.read_text())
+            if report.get("universe_captured_at") == bundle["captured_at"]:
+                self.coverage["history_errors"] = report.get("failed_tickers", {})
+        try:
+            check_candidate(Store(self.root), day, set(validated), self.coverage, self.settings)
+        except RankingHeld:
+            if not (self.root / "snapshots" / day / "current.json").exists():
+                atomic_json(path, bundle)
+            raise
         if any(check["shortfall"] for check in checks.values()):
             detail = ", ".join(
                 f"{name} {c['count']}/{total} ({c['count'] / total:.2%}, "

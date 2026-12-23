@@ -17,7 +17,7 @@ from marketcap.calendar import (
 )
 from marketcap.models import DataError, positive
 from marketcap.providers.yahoo import YahooProvider, select_universe
-from marketcap.storage import atomic_json, json_bytes
+from marketcap.storage import Store, atomic_json, json_bytes
 
 BATCH_SIZE = 20
 PRICE_BASIS = "yahoo_daily_close_split_adjusted_not_dividend_adjusted"
@@ -150,6 +150,7 @@ def collect_market_closes(
     now = now or datetime.now(UTC)
     provider.captured_closes = None
     cutoff = latest_completed(now)
+    scheduled = start is None and end is None
     end = end or cutoff
     start = start or end
     if end > cutoff or start > end:
@@ -211,9 +212,35 @@ def collect_market_closes(
                         "source": "yahoo",
                         "price_basis": "yahoo_regular_close",
                     }
-            pending = [ticker for ticker in tickers if ticker not in quick]
+            report["prices_from_regular_quotes"] = len(daily[str(days[0])])
+            retry_path = directory / "verified-for-retry.json"
+            if scheduled and retry_path.exists() and not regular_session_open(now):
+                evidence = json.loads(retry_path.read_text())
+                verified = datetime.fromisoformat(evidence["verified_at"])
+                if (
+                    evidence["trade_date"] == str(cutoff)
+                    and latest_completed(verified) == cutoff
+                    and not regular_session_open(verified)
+                    and verified <= now
+                ):
+                    for row in evidence["prices"]:
+                        if row.get("trade_date") == str(cutoff) and row["ticker"] in listings:
+                            daily[str(cutoff)].setdefault(row["ticker"], row)
+            captured = datetime.fromisoformat(bundle["captured_at"])
+            can_checkpoint = (
+                scheduled
+                and captured.tzinfo is not None
+                and latest_completed(captured) == cutoff
+                and not regular_session_open(captured)
+            )
+            pending = [ticker for ticker in tickers if ticker not in daily[str(days[0])]]
+            if scheduled:
+                store = Store(root)
+                prior = [day for day in store.dates() if day < cutoff]
+                if prior:
+                    ranks = {r["ticker"]: r["rank"] for r in store.load(prior[-1])["rankings"]}
+                    pending.sort(key=lambda ticker: ranks.get(ticker, float("inf")))
             report["processed_tickers"] = len(tickers) - len(pending)
-            report["prices_from_regular_quotes"] = report["processed_tickers"]
             history = YahooDailyBatch(provider)
             for offset in range(0, len(pending), BATCH_SIZE):
                 batch = pending[offset : offset + BATCH_SIZE]
@@ -244,6 +271,22 @@ def collect_market_closes(
                             "source": "yahoo",
                             "price_basis": PRICE_BASIS,
                         }
+                if values and can_checkpoint:
+                    verified = datetime.now(UTC)
+                    if (
+                        captured <= verified
+                        and latest_completed(verified) == cutoff
+                        and not regular_session_open(verified)
+                    ):
+                        atomic_json(
+                            retry_path,
+                            {
+                                "trade_date": str(cutoff),
+                                "verified_at": verified.isoformat(),
+                                "universe_captured_at": bundle["captured_at"],
+                                "prices": list(daily[str(cutoff)].values()),
+                            },
+                        )
                 report["processed_tickers"] += len(batch)
                 report["api_requests"] = provider.requests_made
                 atomic_json(status_path, report)
@@ -277,7 +320,6 @@ def collect_market_closes(
             report["counts_by_date"] = {day: len(rows) for day, rows in daily.items()}
             report["state"] = "partial" if any(report["missing_by_date"].values()) else "ok"
             report["completed_at"] = datetime.now(UTC).isoformat()
-            captured = datetime.fromisoformat(bundle["captured_at"])
             verified = datetime.fromisoformat(report["completed_at"])
             if (
                 str(cutoff) in daily
@@ -294,6 +336,11 @@ def collect_market_closes(
                     "verified_at": report["completed_at"],
                     "prices": list(daily[str(cutoff)].values()),
                 }
+                if scheduled:
+                    if report["missing_by_date"][str(cutoff)]:
+                        atomic_json(retry_path, provider.captured_closes)
+                    else:
+                        retry_path.unlink(missing_ok=True)
         except Exception as exc:
             report["state"] = "error"
             report["error"] = (

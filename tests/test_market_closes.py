@@ -397,3 +397,60 @@ def test_cli_intraday_always_saves_previous_close_before_optional_live_quotes(
     else:
         assert not (tmp_path / "provisional.json").exists()
     assert json.loads((tmp_path / "status.json").read_text())["closing_prices"]["state"] == "ok"
+
+
+def test_partial_session_retries_only_unverified_and_holds_until_recovery(
+    tmp_path, settings, now, monkeypatch
+):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("marketcap.market_closes.datetime", Clock)
+    yesterday = date(2026, 9, 29)
+    prior = bundle()
+    prior.update(trade_date=str(yesterday), captured_at="2026-09-29T23:00:00+00:00")
+    for q in prior["quotes"]:
+        q["regularMarketTime"] -= 86400
+    (tmp_path / "bundles").mkdir()
+    (tmp_path / "bundles" / f"{yesterday}.json").write_text(json.dumps(prior))
+    first = YahooProvider(settings, tmp_path)
+    run(first, settings, tmp_path, now=now, start=yesterday, end=yesterday)
+
+    data = bundle()
+    for q in data["quotes"]:
+        q["regularMarketTime"] += 85
+    calls = []
+
+    def fetch(self, tickers, start, end):
+        calls.append(tickers)
+        payload = history(tickers, [end])
+        if len(calls) == 1:
+            for row in payload["result"]:
+                if row["symbol"] == "ALPHA":
+                    row["response"][0]["indicators"]["quote"][0]["close"] = [None]
+        return payload
+
+    monkeypatch.setattr(YahooDailyBatch, "fetch", fetch)
+    for expected in ["held", "ok"]:
+        provider = YahooProvider(settings, tmp_path)
+        collect_market_closes(provider, now=now, bundle=data)
+        monkeypatch.setattr(
+            provider,
+            "fetch_bundle",
+            lambda day, p=provider: {**data, "closing_prices": p.captured_closes},
+        )
+        status = run(provider, settings, tmp_path, now=now)
+        assert status["state"] == expected
+        if expected == "held":
+            assert Store(tmp_path).dates() == [yesterday]
+            assert status["continuity"]["missing"] == {"ALPHA": "late_quote"}
+            coverage = json.loads((tmp_path / "coverage/2026-09-30.json").read_text())
+            assert coverage["history_errors"]["ALPHA"] == "No completed-session prices returned"
+            export_site(tmp_path, tmp_path / "site")
+            index = json.loads((tmp_path / "site/index.json").read_text())
+            assert index["dates"][-1] == str(yesterday)
+            assert index["status"]["held_date"] == "2026-09-30"
+    assert calls[1:] == [["ALPHA"]]
+    assert len(Store(tmp_path).load(date(2026, 9, 30))["rankings"]) == 3

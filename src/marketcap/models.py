@@ -31,6 +31,8 @@ class Settings:
     minimum_universe_ratio: float = 0.9
     minimum_quote_coverage: float = 0.98
     minimum_closing_quote_coverage: float = 0.98
+    protected_top_ranks: int = 100
+    hold_missing_ratio: float = 0.03
     company_names: dict[str, str] = field(default_factory=dict)
     identity_overrides: dict[str, dict[str, str]] = field(default_factory=dict)
 
@@ -57,6 +59,12 @@ class Settings:
             raise DataError("Invalid quote coverage threshold")
         if not 0 < result.minimum_closing_quote_coverage <= 1:
             raise DataError("Invalid closing quote coverage threshold")
+        if (
+            type(result.protected_top_ranks) is not int
+            or result.protected_top_ranks < 1
+            or not 0 < result.hold_missing_ratio <= 1
+        ):
+            raise DataError("Invalid ranking continuity threshold")
         if not result.security_types or set(result.security_types) - {"CS", "ADR", "ETF"}:
             raise DataError("Supported instruments are CS, ADR and ETF")
         if not result.exchanges or set(result.exchanges) - {"XNYS", "XNAS", "XASE", "ARCX", "BATS"}:
@@ -74,6 +82,8 @@ class Settings:
                     for k, v in values.items()
                     if k
                     not in (
+                        "protected_top_ranks",
+                        "hold_missing_ratio",
                         "requests_per_minute",
                         "max_requests_per_run",
                         "max_retries",

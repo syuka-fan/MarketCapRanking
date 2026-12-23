@@ -32,6 +32,8 @@ $('app').innerHTML = `
   </header>
   <main class="shell">
     <div id="notice" class="notice" role="status" hidden></div>
+    <details id="held-omissions" hidden><summary></summary><p></p></details>
+    <details id="omissions" hidden><summary></summary><p></p></details>
     <section class="hero">
       <div><div class="eyebrow">매일 기록하는 시장의 순서</div><h1>종목의 가치,<br class="mobile-break"> 순위의 변화.</h1><p class="hero-copy">미국 본장 종가로 살펴보는 종목 시가총액과 일별 순위 기록</p></div>
       <div class="asof"><span class="label">미국 기준 거래일</span><strong id="asof-date">—</strong><span id="updated-at">데이터를 불러오는 중입니다</span></div>
@@ -67,6 +69,7 @@ let selected = new Set<string>();
 let pageSize = 50;
 let displayedDate = '';
 let baseNotice = '';
+let dayNotice = '';
 let dayRequest = 0;
 let chartRequest = 0;
 const history = new Map<string, Record<string, Point>>();
@@ -80,12 +83,13 @@ async function json<T>(path: string): Promise<T> {
 }
 
 function notice(message: string) {
-  const fullMessage = [baseNotice, message].filter(Boolean).join(' ');
+  const fullMessage = [baseNotice, dayNotice, message].filter(Boolean).join(' ');
   $('notice').textContent = fullMessage;
   $('notice').hidden = !fullMessage;
 }
 
 function change(row: Row): string {
+  if (row.change_state === 'returning') return '<span class="delta">재등장</span>';
   if (row.change_state === 'new') return '<span class="delta new">NEW</span>';
   if (row.rank_change === null) return '<span class="delta flat" title="직전 거래일 비교 데이터 없음">—</span>';
   if (row.rank_change === 0) return '<span class="delta flat">–</span>';
@@ -179,15 +183,45 @@ async function renderChart() {
   }
 }
 
+const reasonNames: Record<string, string> = {
+  wrong_date: '거래일 불일치', late_quote: '마감 시각 초과', invalid_shares: '발행주식 수 오류',
+  missing_name: '종목명 누락', unquoted: '시세 미수신', left_directory: '대상 명부에서 제외', other: '기타 검증 실패',
+};
+
+function showOmissions(id: string, label: string, omissions: Record<string, string>) {
+  const groups = new Map<string, string[]>();
+  for (const [ticker, reason] of Object.entries(omissions)) {
+    if (!groups.has(reason)) groups.set(reason, []);
+    groups.get(reason)!.push(ticker);
+  }
+  const details = $<HTMLDetailsElement>(id);
+  details.hidden = !groups.size;
+  details.open = false;
+  details.querySelector('summary')!.textContent = label + ' ' + number.format(Object.keys(omissions).length) + '개 · 사유 보기';
+  details.querySelector('p')!.textContent = [...groups].map(([reason, ts]) =>
+    (reasonNames[reason] ?? reason) + ' (' + ts.length + '개) · ' + ts.join(', ')).join('\n');
+}
+
 async function loadDay(resetSelection = false) {
   const request = ++dayRequest;
   try {
     const day = $<HTMLSelectElement>('date').value;
-    const result = await json<{ rows: Row[] }>(`days/${day}.json`);
+    const result = await json<{ rows: Row[]; omissions?: Record<string, string>; coverage?: Partial<Index['coverage']> }>(`days/${day}.json`);
     if (request !== dayRequest) return;
     rows = result.rows;
     displayedDate = day;
+    showOmissions('omissions', day + ' 순위 제외', result.omissions ?? {});
     const provisional = day === index.provisional_date;
+    const coverage = result.coverage ?? (day === index.dates.at(-1) ? index.coverage : undefined);
+    const dayMessages = [];
+    if (coverage?.directory_eligible) {
+      dayMessages.push(day + ' 대상 ' + number.format(coverage.directory_eligible) + '개 중 ' + number.format(rows.length) + '개를 순위에 포함했습니다.');
+      if (coverage.by_type) dayMessages.push(Object.entries(coverage.by_type).map(([kind, value]) =>
+        (kind === 'CS' ? '보통주' : kind) + ' ' + number.format(value.ranked) + '개').join(' · '));
+      if (coverage.is_partial) dayMessages.push('일부 종목의 가격 또는 발행주식 수를 확인하지 못했습니다.');
+      if (coverage.stale_quote_tickers?.length) dayMessages.push('당일 체결이 없는 ' + number.format(coverage.stale_quote_tickers.length) + '개 종목은 마지막 체결일을 표시합니다.');
+    }
+    dayNotice = dayMessages.join(' ');
     $('price-heading').textContent = provisional ? '장중 가격 (잠정)' : '본장 종가';
     $('price-basis').textContent = provisional ? 'USD · 장중·잠정 기준' : 'USD · 본장 종가 기준';
     $('table-heading').textContent = provisional ? '시가총액 순위 · 장중·잠정' : '시가총액 순위';
@@ -274,13 +308,14 @@ async function boot() {
     if (index.close_status?.state === 'error') messages.push('최근 종가 수집에 실패하여 이전에 확인된 종가 이력을 유지합니다.');
     if (Object.values(index.close_status?.missing_counts_by_date ?? {}).some(count => count > 0)) messages.push('일부 종목·거래일의 종가가 제공되지 않아 종가 CSV에는 확인된 값만 포함합니다.');
     if (index.status.state === 'incomplete') messages.push('일부 과거 거래일의 원본이 없어 이력에 빈 구간이 있습니다. 확인된 거래일만 표시합니다.');
-    if (index.coverage) {
-      const coverage = index.coverage;
-      if (coverage.is_partial) messages.push('해당 거래일의 종가·발행수가 확인된 종목만 순위에 포함합니다. 미체결·미제공 종목이 있어 전체 시장 순위와 차이가 날 수 있습니다.');
-      const excluded = coverage.excluded_quotes?.length ?? 0;
-      messages.push(`대상 명부 ${number.format(coverage.directory_eligible)}개 티커 중 ${number.format(coverage.rankable_tickers ?? coverage.quoted_eligible)}개를 검증했습니다. 미제공 ${number.format(coverage.unquoted_tickers.length)}개, 가격·시총 미검증 ${number.format(excluded)}개는 순위에서 제외됩니다.`);
-      if (coverage.by_type) messages.push(Object.entries(coverage.by_type).map(([kind, value]) => `${kind === 'CS' ? '보통주' : kind} ${number.format(value.ranked)}개`).join(' · ') + '를 각각 순위에 포함합니다.');
-      if (coverage.stale_quote_tickers?.length) messages.push(`당일 체결이 없는 ${number.format(coverage.stale_quote_tickers.length)}개 티커는 마지막 체결일을 가격 옆에 표시합니다.`);
+    if (index.status.held_date && index.status.continuity) {
+      const check = index.status.continuity;
+      const reason = check.reason === 'missing_evidence' ? '당일 검증 원본 부족' : '기존 대상 종목 ' + check.eligible_missing + '개 미확인';
+      messages.push(index.status.held_date + ' 순위 확정 보류 · ' + reason + '. 최근 확정 거래일 ' + (closedDates.at(-1) ?? '없음') + '.');
+      if ((index.status.unresolved_holds?.length ?? 0) > 1)
+        messages.push('미해결 보류 거래일 · ' + index.status.unresolved_holds!.join(', '));
+      if (check.missing_top.length) messages.push('누락된 상위 종목 · ' + check.missing_top.join(', '));
+      showOmissions('held-omissions', index.status.held_date + ' 직전 확정 순위 대비 누락', check.missing);
     }
     if (index.status.expected_trade_date && latest < index.status.expected_trade_date)
       messages.push(`아직 ${index.status.expected_trade_date} 거래일 데이터가 준비되지 않았습니다.`);

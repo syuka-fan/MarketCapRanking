@@ -217,6 +217,13 @@ def test_all_pages_become_rankings_with_no_fixed_ticker_or_top_n_limit(
         "_text",
         lambda url: data["nasdaqlisted" if url.endswith("/nasdaqlisted.txt") else "otherlisted"],
     )
+
+    class CaptureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("marketcap.providers.yahoo.datetime", CaptureClock)
     captured = provider.fetch_universe(require_closed=True)
     monkeypatch.setattr(provider, "fetch_bundle", lambda day: {**captured, "trade_date": day})
     status = run(provider, settings, tmp_path, now=now)

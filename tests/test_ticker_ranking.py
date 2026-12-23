@@ -65,11 +65,13 @@ def test_adr_without_english_suffix_and_etf_use_their_own_units(settings):
         ),
     ]
     data["etf_shares"] = {
+        "captured_at": data["captured_at"],
         "columns": ETF_COLUMNS,
         "totalCount": 1,
         "data": [{"s": "AMEX:VOO", "d": ["VOO", "fund", "etf", 100, "USD", "AMEX"]}],
     }
     data["stock_shares"] = {
+        "captured_at": data["captured_at"],
         "columns": STOCK_COLUMNS,
         "totalCount": 2,
         "data": [

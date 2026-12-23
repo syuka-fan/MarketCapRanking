@@ -181,3 +181,19 @@ def test_older_refresh_reuses_immutable_revision(tmp_path, provider, settings, n
 
     run(provider, settings, tmp_path, now=now + timedelta(hours=1), refresh=True)
     assert original.read_bytes() == original_bytes
+
+
+def test_export_labels_return_after_single_ticker_gap(tmp_path, provider, settings, now):
+    store = Store(tmp_path)
+    run(provider, settings, tmp_path, now=now, start=date(2026, 9, 28))
+    day = date(2026, 9, 29)
+    snapshot = store.load(day)
+    ticker = snapshot["rankings"][0]["ticker"]
+    for field in ["prices", "rankings", "securities"]:
+        snapshot[field] = [r for r in snapshot[field] if r["ticker"] != ticker]
+    store.save(snapshot, {})
+    export_site(tmp_path, tmp_path / "site")
+    current = json.loads((tmp_path / "site/days/2026-09-30.json").read_text())["rows"]
+    returning = next(r for r in current if r["ticker"] == ticker)
+    assert returning["change_state"] == "returning"
+    assert returning["rank_change"] is None

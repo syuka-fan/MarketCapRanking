@@ -91,3 +91,8 @@ tbody tr:last-child td { border-bottom: 0; }tbody tr:hover { background: #152332
   .table-tools { flex-wrap: wrap; }.search-label { flex-basis: 55%; }.download { margin-left: auto; }.table-tools select { padding-right: 15px; font-size: 10px; }th, td { padding-left: 13px; padding-right: 13px; }th:first-child, td:first-child { padding-left: 16px; }.company-cell { gap: 8px; }.company-cell strong { font-size: 11px; }.avatar { width: 29px; height: 29px; }.table-foot > span:last-child { display: none; }.footer { margin-top: 30px; flex-direction: column; padding-bottom: 25px; }.method { font-size: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0ms !important; transition-duration: 0ms !important; } }
+
+
+:is(#omissions, #held-omissions) { margin-block: 1rem; }
+:is(#omissions, #held-omissions) summary { cursor: pointer; }
+:is(#omissions, #held-omissions) p { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.6; }

@@ -29,6 +29,7 @@ RANK_COLUMNS = [
     "ticker",
     "shares_outstanding",
     "shares_source",
+    "shares_captured_at",
     "security_type",
     "method",
     "source",
@@ -58,9 +59,11 @@ class Store:
         self.root = root
 
     def dates(self) -> list[date]:
+        holds = self.load_holds()
         return sorted(
             date.fromisoformat(p.parent.name)
             for p in (self.root / "snapshots").glob("*/current.json")
+            if not holds.get(p.parent.name, {}).get("withhold_existing")
         )
 
     def load(self, day: date) -> dict:
@@ -70,6 +73,37 @@ class Store:
         if len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision):
             raise DataError("Invalid snapshot revision")
         return json.loads((directory / "revisions" / revision / "snapshot.json").read_text())
+
+    def load_holds(self) -> dict:
+        path = self.root / "holds.json"
+        if path.exists():
+            return json.loads(path.read_text())
+        # Older runs kept only the last attempt in status.json. A later error
+        # can erase that notice while the dated coverage still records the hold.
+        holds = {}
+        for report in (self.root / "coverage").glob("????-??-??.json"):
+            comparison = json.loads(report.read_text()).get("continuity")
+            if comparison and comparison.get("held"):
+                holds[report.stem] = comparison
+        status_path = self.root / "status.json"
+        if status_path.exists():
+            old = json.loads(status_path.read_text())
+            if old.get("held_date") and old.get("continuity"):
+                holds.setdefault(old["held_date"], old["continuity"])
+        return holds
+
+    def save_holds(self, holds: dict) -> None:
+        atomic_json(self.root / "holds.json", holds)
+
+    def add_hold_status(self, status: dict) -> None:
+        holds = self.load_holds()
+        status["unresolved_holds"] = sorted(holds)
+        if holds:
+            day = max(holds)
+            status.update(held_date=day, continuity=holds[day])
+        else:
+            status.pop("held_date", None)
+            status.pop("continuity", None)
 
     def save(self, snapshot: dict, raw: dict) -> bool:
         existing_days = self.dates()

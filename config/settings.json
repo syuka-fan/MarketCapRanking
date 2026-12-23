@@ -20,6 +20,8 @@
   "minimum_universe_ratio": 0.9,
   "minimum_quote_coverage": 0.98,
   "minimum_closing_quote_coverage": 0.9,
+  "protected_top_ranks": 100,
+  "hold_missing_ratio": 0.03,
   "company_names": {},
   "identity_overrides": {}
 }

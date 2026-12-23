@@ -145,7 +145,7 @@ def main() -> int:
                     result["state"] = "partial"
                 atomic_json(args.data_dir / "status.json", result)
             print(json.dumps(result, ensure_ascii=False))
-            return 1 if result["state"] == "incomplete" else 0
+            return 1 if result["state"] in {"incomplete", "held"} else 0
         if args.command == "probe":
             settings = Settings.read(args.settings)
             provider = YahooProvider(settings, args.output.parent)

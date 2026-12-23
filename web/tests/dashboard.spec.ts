@@ -92,3 +92,23 @@ test('historical prices are downloadable without inventing historical ranks', as
   await expect(page.locator('#stat-days')).toHaveText('0');
   await expect(page.locator('#chart-empty')).toContainText('종가 2거래일은 CSV로 제공');
 });
+
+test('held date, selected date omissions and returning tickers are distinguishable', async ({ page }) => {
+  const fixture = createMarketFixture();
+  const day = fixture.index.dates.at(-1)!;
+  fixture.index.status = { ...fixture.index.status, state: 'error', held_date: '2026-10-01',
+    continuity: { missing: { ABC: 'late_quote' }, missing_top: ['ABC'], eligible_missing: 1 } };
+  fixture.days[day].rows[0].change_state = 'returning';
+  await mockMarket(page, fixture);
+  await page.route('**/data/days/' + day + '.json', route => route.fulfill({
+    json: { ...fixture.days[day], omissions: { XYZ: 'invalid_shares' } },
+  }));
+  await page.goto('/');
+  await expect(page.locator('#notice')).toContainText('2026-10-01 순위 확정 보류');
+  await expect(page.locator('#asof-date')).toHaveText('2026.09.30');
+  await expect(page.locator('#rows')).toContainText('재등장');
+  await page.locator('#omissions summary').click();
+  await expect(page.locator('#omissions p')).toHaveText('발행주식 수 오류 (1개) · XYZ');
+  await page.locator('#date').selectOption('2026-09-29');
+  await expect(page.locator('#omissions')).toBeHidden();
+});

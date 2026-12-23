@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 
 from marketcap.calendar import previous_session, sessions
+from marketcap.continuity import omission_reasons
 from marketcap.market_closes import export_closes
 from marketcap.storage import Store, atomic_json
 
@@ -30,7 +31,6 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     provisional = json.loads(provisional_path.read_text()) if provisional_path.exists() else None
     if provisional and closed_dates and provisional["trade_date"] <= str(closed_dates[-1]):
         provisional = None
-    dates = closed_dates + ([date.fromisoformat(provisional["trade_date"])] if provisional else [])
     status_path = root / "status.json"
     status = (
         json.loads(status_path.read_text())
@@ -41,6 +41,12 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             "last_success_at": None,
         }
     )
+    store.add_hold_status(status)
+    if status.get("held_date") and (
+        not closed_dates or status["held_date"] >= str(closed_dates[-1])
+    ):
+        provisional = None
+    dates = closed_dates + ([date.fromisoformat(provisional["trade_date"])] if provisional else [])
     destination.mkdir(parents=True, exist_ok=True)
     price_dates = export_closes(root, destination)
     close_history_hash = (
@@ -87,6 +93,8 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             change_state = (
                 "known"
                 if instrument_id in previous
+                else "returning"
+                if has_prior and instrument_id in instrument_index
                 else "new"
                 if has_prior
                 else "baseline"
@@ -125,7 +133,17 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
                 )
         atomic_json(
             destination / "days" / f"{day}.json",
-            {"date": day.isoformat(), "is_final_close": not is_provisional, "rows": rows},
+            {
+                "date": day.isoformat(),
+                "is_final_close": not is_provisional,
+                "rows": rows,
+                "omissions": omission_reasons(snapshot.get("coverage") or {}),
+                "coverage": {
+                    k: v
+                    for k, v in (snapshot.get("coverage") or {}).items()
+                    if k in {"directory_eligible", "by_type", "stale_quote_tickers", "is_partial"}
+                },
+            },
         )
         prior_day = day
         previous_ranks = {r["instrument_id"]: r["rank"] for r in snapshot["rankings"]}

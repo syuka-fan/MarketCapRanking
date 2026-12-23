@@ -114,13 +114,19 @@ jobs:
                       target = end if start == end else f'{start} through {end}'
                   summary.write(f'## {filename}\n\n')
                   for key in ('state', 'expected_trade_date', 'start_date', 'end_date',
-                              'updated_dates', 'unrecoverable_dates', 'error'):
+                              'updated_dates', 'unrecoverable_dates', 'unresolved_holds', 'error'):
                       if key in status:
                           summary.write(f'- **{key}**: `{status[key]}`\n')
               for path in sorted((root / 'coverage').glob('*.json')):
                   if path.stat().st_mtime_ns < started:
                       continue
                   coverage = json.loads(path.read_text())
+                  if comparison := coverage.get('continuity'):
+                      decision = 'HOLD' if comparison['held'] else 'PASS'
+                      summary.write(f"- {path.stem} continuity ({decision}), baseline {comparison['baseline']}: "
+                                    f"{comparison['eligible_missing']}/{comparison['eligible_prior']} missing; "
+                                    f"top: {', '.join(comparison['missing_top']) or 'none'}; "
+                                    f"reasons: {comparison['counts']}\n")
                   for name, check in coverage.get('checks', {}).items():
                       n, total = check['count'], check['total']
                       outcome = 'FAIL' if check['shortfall'] else 'PASS'

@@ -8,6 +8,13 @@ from decimal import ROUND_HALF_UP, localcontext
 from pathlib import Path
 
 from marketcap.calendar import latest_completed, sessions
+from marketcap.continuity import (
+    RankingHeld,
+    check_candidate,
+    compare_ranking,
+    complete_evidence,
+    missing_evidence,
+)
 from marketcap.identity import identify
 from marketcap.models import DataError, Security, Settings, positive
 from marketcap.providers import Provider
@@ -57,6 +64,19 @@ def collect_day(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     def cached(key: str, fetch, validate):
+        # Yahoo already archives the entire daily input. Derive every row from that
+        # one bundle so a resumed run cannot mix cached rows and new evidence.
+        if provider.name == "yahoo":
+            try:
+                value = fetch()
+                validate(value)
+            except RankingHeld:
+                raise
+            except (DataError, OSError, ValueError, KeyError) as exc:
+                if not refresh and (cache_dir / "universe.json").is_file():
+                    raise missing_evidence(label) from exc
+                raise
+            return value
         # Hashed keys and fixed names avoid ticker-dependent filesystem paths.
         path = cache_dir / f"{key}.json"
         if path.exists() and not refresh:
@@ -146,6 +166,11 @@ def collect_day(
                 "issuer_id": representative.company_id,
                 "shares_outstanding": detail.get("shares_outstanding", str(shares or "")),
                 "shares_source": detail.get("shares_source", provider.name),
+                **(
+                    {"shares_captured_at": detail["shares_captured_at"]}
+                    if "shares_captured_at" in detail
+                    else {}
+                ),
                 "method": detail.get("method", METHOD),
             }
         )
@@ -196,6 +221,9 @@ def run(
             "error": None,
         }
         try:
+            holds = store.load_holds()
+            if not (root / "holds.json").exists() and provider.name == "yahoo":
+                store.save_holds(holds)
             dates = store.dates()
             if dates:
                 existing = store.load(dates[-1])
@@ -213,29 +241,65 @@ def run(
             status["unrecoverable_dates"] = []
             for day in targets:
                 update_latest = daily_update and day == latest
-                if day in dates and not refresh and not update_latest:
+                if day in dates and str(day) not in holds and not refresh and not update_latest:
                     continue
                 if (
                     getattr(provider, "latest_only", False)
                     and (day != latest or archives_only)
                     and not (root / "bundles" / f"{day}.json").exists()
                 ):
+                    if (root / "pending" / str(day)).exists() and provider.name == "yahoo":
+                        comparison = missing_evidence(str(day)).comparison
+                        holds.setdefault(str(day), comparison)
+                        store.save_holds(holds)
+                        status.setdefault("held_dates", []).append(str(day))
                     status["unrecoverable_dates"].append(str(day))
                     continue
                 if update_latest and hasattr(provider, "refresh_latest"):
                     provider.refresh_latest(str(day))
-                snapshot, raw = collect_day(
-                    provider, settings, store, day, now, refresh or update_latest
-                )
+                try:
+                    snapshot, raw = collect_day(
+                        provider, settings, store, day, now, refresh or update_latest
+                    )
+                    if provider.name == "yahoo":
+                        check_candidate(
+                            store,
+                            str(day),
+                            {r["ticker"] for r in snapshot["rankings"]},
+                            snapshot.get("coverage"),
+                            settings,
+                        )
+                except RankingHeld as exc:
+                    decision = exc.comparison.copy()
+                    if holds.get(exc.day, {}).get("withhold_existing"):
+                        decision["withhold_existing"] = True
+                    elif day in dates and decision["baseline"]:
+                        existing = store.load(day)
+                        baseline = store.load(date.fromisoformat(decision["baseline"]))
+                        ranked = {r["ticker"] for r in existing["rankings"]}
+                        coverage = existing.get("coverage")
+                        decision["withhold_existing"] = (
+                            not complete_evidence(ranked, coverage)
+                            or compare_ranking(baseline, ranked, coverage, settings)["held"]
+                        )
+                    # Publish the hold and the visibility of the old revision atomically.
+                    holds[exc.day] = decision
+                    store.save_holds(holds)
+                    status.setdefault("held_dates", []).append(exc.day)
+                    continue
                 if not frozen_clock:
                     snapshot["collected_at"] = datetime.now(UTC).isoformat()
                 if store.save(snapshot, raw):
                     status["updated_dates"].append(day.isoformat())
+                if holds.pop(str(day), None) is not None:
+                    store.save_holds(holds)
                 # Successful raw responses are preserved inside the revision.
                 shutil.rmtree(root / "pending" / day.isoformat(), ignore_errors=True)
             status["state"] = "ok" if status["updated_dates"] else "unchanged"
             if status["unrecoverable_dates"]:
                 status["state"] = "incomplete"
+            if status.get("held_dates"):
+                status["state"] = "held"
         except Exception as exc:
             status["state"] = "error"
             status["error"] = (
@@ -251,5 +315,6 @@ def run(
             status["ticker_count"] = len(last["prices"]) if last else 0
             status["coverage"] = last.get("coverage") if last else None
             status["api_requests"] = getattr(provider, "requests_made", 0)
+            store.add_hold_status(status)
             store.status(status)
         return status

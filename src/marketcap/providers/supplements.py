@@ -40,7 +40,7 @@ def kis_rows(text: str) -> dict:
     return result
 
 
-def _units(bundle: dict, columns: list, *, etf: bool) -> dict:
+def _units(bundle: dict, columns: list, *, etf: bool, qualified: bool) -> dict:
     if bundle.get("columns") != columns:
         raise DataError("Ticker shares response schema changed")
     rows = bundle.get("data", [])
@@ -61,20 +61,25 @@ def _units(bundle: dict, columns: list, *, etf: bool) -> dict:
             continue
         if shares is None:
             continue
-        shares = positive(shares, "ticker shares outstanding")
-        ticker = ticker.replace(".", "-")
+        try:
+            shares = positive(shares, "ticker shares outstanding")
+        except DataError:
+            if qualified:
+                continue
+            raise
+        ticker = row["s"] if qualified else ticker.replace(".", "-")
         if ticker in result:
             raise DataError(f"Ambiguous ticker: {ticker}")
         result[ticker] = str(shares)
     return result
 
 
-def etf_units(bundle: dict) -> dict:
-    return _units(bundle, ETF_COLUMNS, etf=True)
+def etf_units(bundle: dict, *, qualified=False) -> dict:
+    return _units(bundle, ETF_COLUMNS, etf=True, qualified=qualified)
 
 
-def stock_units(bundle: dict) -> dict:
-    return _units(bundle, STOCK_COLUMNS, etf=False)
+def stock_units(bundle: dict, *, qualified=False) -> dict:
+    return _units(bundle, STOCK_COLUMNS, etf=False, qualified=qualified)
 
 
 def fetch_supplements(budget, include_etf: bool) -> dict:
@@ -139,7 +144,7 @@ def fetch_supplements(budget, include_etf: bool) -> dict:
             },
         ],
     )
-    stock_units(result["stock_shares"])
+    stock_units(result["stock_shares"], qualified=True)
     if include_etf:
         # ETF units use a different field from stock/ADR share-class shares.
         result["etf_shares"] = fetch_units(
@@ -149,5 +154,5 @@ def fetch_supplements(budget, include_etf: bool) -> dict:
                 {"left": "subtype", "operation": "equal", "right": "etf"},
             ],
         )
-        etf_units(result["etf_shares"])
+        etf_units(result["etf_shares"], qualified=True)
     return result

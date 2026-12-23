@@ -9,7 +9,7 @@ export interface Row extends Point {
   shares_outstanding: string;
   shares_source: string;
   rank_change: number | null;
-  change_state: 'known' | 'new' | 'baseline' | 'gap';
+  change_state: 'known' | 'new' | 'baseline' | 'gap' | 'returning';
 }
 export interface Index {
   schema_version: number;
@@ -42,6 +42,9 @@ export interface Index {
     last_success_at: string | null;
     attempted_at?: string;
     expected_trade_date?: string;
+    held_date?: string;
+    unresolved_holds?: string[];
+    continuity?: { missing: Record<string, string>; missing_top: string[]; eligible_missing: number | null; reason?: string };
     latest_trade_date: string | null;
   };
 }
