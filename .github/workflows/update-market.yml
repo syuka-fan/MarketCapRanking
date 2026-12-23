@@ -148,6 +148,12 @@ jobs:
                                     f"- HTTP requests: {status.get('api_requests', 0)}/{budget}\n")
                   elif provisional := status.get('provisional_trade_date'):
                       target = f'{provisional} (provisional)'
+                      if status.get('state') == 'provisional':
+                          live = status['coverage']
+                          excluded = {q['ticker'] for q in live['excluded_quotes']}
+                          summary.write(f"- Valid provisional quotes: {live['rankable_tickers']}/{live['directory_eligible']}, "
+                                        f"additional quotes: {len(set(live.get('additional_quotes', [])) - excluded)}, "
+                                        f"additional shares: {len(set(live.get('additional_shares', [])) - excluded)}\n")
                   elif not target and (expected := status.get('expected_trade_date')):
                       end = str(date.fromisoformat(os.environ['TO_DATE'] or expected))
                       start = str(date.fromisoformat(os.environ['FROM_DATE'] or end))
@@ -161,6 +167,8 @@ jobs:
                   if path.stat().st_mtime_ns < started:
                       continue
                   coverage = json.loads(path.read_text())
+                  if coverage.get('additional_shares'):
+                      summary.write(f"- {path.stem} additional share counts: {len(coverage['additional_shares'])}\n")
                   if comparison := coverage.get('continuity'):
                       prior = comparison['eligible_prior']
                       ratio = f"{comparison['eligible_missing']/prior:.2%}" if prior else "unavailable"

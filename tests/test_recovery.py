@@ -398,3 +398,95 @@ def test_next_session_rechecks_held_date_before_new_ranking(tmp_path, settings, 
     assert status["updated_dates"] == [str(DAY), str(next_day)]
     assert Store(tmp_path).load(next_day)["coverage"]["continuity"]["baseline"] == str(DAY)
     assert Store(tmp_path).load_holds() == {}
+
+
+def test_targeted_yahoo_shares_replay_without_replacing_close(tmp_path, settings, now, monkeypatch):
+    from marketcap.providers.yahoo import YfData
+
+    data = bundle()
+    data["quotes"][0].update(exchange="NMS", sharesOutstanding=None)
+    provider = YahooProvider(settings, tmp_path)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def response(self, url, params):
+        assert params["symbols"] == "ALPHA"
+        row = {**data["quotes"][0], "sharesOutstanding": 120, "regularMarketPrice": 999}
+        return {"quoteResponse": {"result": [row]}}
+
+    monkeypatch.setattr("marketcap.providers.yahoo.datetime", Clock)
+    monkeypatch.setattr(YfData, "get_raw_json", response)
+    provider.budget.limit = 0
+    provider.fill_quote_gaps(data)
+    assert "quote_batches" not in data
+    provider.budget.limit = 10
+    provider.fill_quote_gaps(data)
+    archive(tmp_path, DAY, data)
+    replay(tmp_path, DAY, settings, now)
+    snapshot = Store(tmp_path).load(DAY)
+    assert snapshot["coverage"]["additional_shares"] == ["ALPHA"]
+    assert (
+        next(r for r in snapshot["rankings"] if r["ticker"] == "ALPHA")["market_cap_usd"]
+        == "1200.00"
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"exchange": "NYQ"},
+        {"exchange": None},
+        {"quoteType": "ETF"},
+        {"currency": "EUR"},
+        {"corporateActions": ["split"]},
+        {"sharesOutstanding": -1},
+    ],
+)
+def test_targeted_shares_reject_conflicts(settings, change):
+    from marketcap.providers.yahoo import select_universe
+
+    data = bundle()
+    data["quotes"][0].update(exchange="NMS", sharesOutstanding=None)
+    data["quote_batches"] = [
+        {
+            "captured_at": data["captured_at"],
+            "tickers": ["ALPHA"],
+            "quotes": [{**data["quotes"][0], "sharesOutstanding": 101, **change}],
+        }
+    ]
+    assert select_universe(data, settings)[0]["ALPHA"]["sharesOutstanding"] is None
+
+
+def test_targeted_quotes_only_for_intraday_with_verified_shares(settings):
+    from marketcap.providers.yahoo import select_universe
+
+    data = bundle()
+    row = data["quotes"].pop(0)
+    row.update(exchange="NMS", marketState="REGULAR", regularMarketTime=1790780340)
+    stamp = "2026-09-30T15:00:00+00:00"
+    data["captured_at"] = stamp
+    batch = {"tickers": ["ALPHA"], "quotes": [row], "captured_at": stamp}
+    data["quote_batches"] = [batch]
+    assert "ALPHA" not in select_universe(data, settings)[0]
+    data["stock_shares"] = {
+        "columns": STOCK_COLUMNS,
+        "totalCount": 1,
+        "captured_at": stamp,
+        "data": [{"s": "NASDAQ:ALPHA", "d": ["ALPHA", "stock", "common", 150, "USD", "NASDAQ"]}],
+    }
+    selected, _, coverage = select_universe(data, settings)
+    assert selected["ALPHA"]["sharesOutstanding"] == "150"
+    assert coverage["additional_quotes"] == ["ALPHA"]
+    batch["quotes"] = [row, row]
+    with pytest.raises(DataError, match="duplicate"):
+        select_universe(data, settings)
+    batch["quotes"] = [row]
+    batch["captured_at"] = "2026-09-29T15:00:00+00:00"
+    assert "ALPHA" not in select_universe(data, settings)[0]
+    data["captured_at"] = data["stock_shares"]["captured_at"] = batch["captured_at"] = bundle()[
+        "captured_at"
+    ]
+    assert "ALPHA" not in select_universe(data, settings)[0]

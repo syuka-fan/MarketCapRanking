@@ -23,6 +23,7 @@ from curl_cffi import requests
 from curl_cffi.const import CurlECode
 from curl_cffi.requests.exceptions import ConnectionError, SSLError, Timeout
 from yfinance.config import YfConfig
+from yfinance.data import YfData
 
 from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
 from marketcap.continuity import RankingHeld, check_candidate
@@ -356,6 +357,60 @@ def select_universe(bundle: dict, settings: Settings) -> tuple[dict, dict, dict]
     return quotes, listings, coverage
 
 
+def missing_shares(quote, listing):
+    return (
+        listing["security_type"] in {"CS", "ADR"}
+        and quote.get("sharesOutstanding") is None
+        and quote.get("quoteType") == "EQUITY"
+        and quote.get("currency") == "USD"
+        and EXCHANGES.get(quote.get("exchange")) == listing["exchange"]
+        and not quote.get("corporateActions")
+    )
+
+
+def apply_quote_batches(bundle, selected, eligible, listings, shares, rejected, captured):
+    """Recheck optional Yahoo quote responses on each replay. Keep screener prices intact."""
+    added, filled = [], []
+    seen = set()
+    for batch in bundle.get("quote_batches", []):
+        stamp = batch["captured_at"]
+        if not same_capture_session(stamp, captured):
+            continue
+        requested = set(batch["tickers"])
+        for row in batch["quotes"]:
+            t = row.get("symbol")
+            if t not in requested or t in seen:
+                raise DataError("Unexpected or duplicate Yahoo quote response")
+            seen.add(t)
+            if t not in eligible or t in rejected or row.get("corporateActions"):
+                continue
+            listing = listings[t]
+            if (
+                row.get("currency") != "USD"
+                or EXCHANGES.get(row.get("exchange")) != listing["exchange"]
+            ):
+                continue
+            try:
+                validate_listing(row, listing)
+                if t in selected:
+                    if not missing_shares(selected[t], listing):
+                        continue
+                    amount = positive(row.get("sharesOutstanding"), "ticker shares outstanding")
+                    selected[t] = {
+                        **selected[t],
+                        "sharesOutstanding": str(amount),
+                        "shares_captured_at": stamp,
+                    }
+                    filled.append(t)
+                elif regular_session_open(captured) and t in shares:
+                    # The provisional validator also checks quote age, market state and price.
+                    selected[t] = {**row, **shares[t]}
+                    added.append(t)
+            except DataError:
+                continue
+    return sorted(added), sorted(filled)
+
+
 def _select_universe(bundle: dict, settings: Settings):
     reference = {}
     for directory in bundle.get("kis_directories", {}).values():
@@ -398,6 +453,9 @@ def _select_universe(bundle: dict, settings: Settings):
                 if valid_times[stamp] and matches_listing
                 else None,
             }
+    added, filled = apply_quote_batches(
+        bundle, selected, eligible, listings, shares, rejected, captured
+    )
     reused = reuse_share_evidence(
         bundle, listings, selected, rejected, bundle.get("previous_shares", {})
     )
@@ -413,6 +471,8 @@ def _select_universe(bundle: dict, settings: Settings):
         "unquoted_tickers": sorted(eligible - selected.keys()),
     }
     coverage["rejected_share_evidence"] = rejected
+    if bundle.get("quote_batches"):
+        coverage.update(additional_quotes=added, additional_shares=filled)
     return selected, listings, coverage, shares
 
 
@@ -617,7 +677,43 @@ class YahooProvider:
             equities.update(
                 captured_at=datetime.now(UTC).isoformat(), http_requests=self.requests_made
             )
+            self.fill_quote_gaps(equities)
         return equities
+
+    def fill_quote_gaps(self, bundle):
+        selected, listings, coverage, shares = _select_universe(bundle, self.settings)
+        targets = sorted(
+            t
+            for t, row in selected.items()
+            if t not in coverage["rejected_share_evidence"] and missing_shares(row, listings[t])
+        )
+        if regular_session_open(datetime.fromisoformat(bundle["captured_at"])):
+            targets.extend(t for t in coverage["unquoted_tickers"] if t in shares)
+        # Reserve the bulk of the shared request budget for dated closing prices.
+        for offset in range(0, min(len(targets), 225), 75):
+            if not self.budget.can_request():
+                break
+            tickers = targets[offset : offset + 75]
+            try:
+                response = YfData(session=self.session).get_raw_json(
+                    "https://query1.finance.yahoo.com/v7/finance/quote",
+                    params={"symbols": ",".join(tickers), "formatted": "false"},
+                )["quoteResponse"]
+                if response.get("error") or not isinstance(response.get("result"), list):
+                    raise DataError("Yahoo quote batch is unavailable")
+            except DataError:
+                raise
+            except Exception as exc:
+                if self.budget.stop_reason:
+                    raise DataError(self.budget.stop_reason) from None
+                print(f"Optional Yahoo quote batch unavailable: {type(exc).__name__}", flush=True)
+                break
+            stamp = datetime.now(UTC).isoformat()
+            bundle.setdefault("quote_batches", []).append(
+                {"tickers": tickers, "quotes": response["result"], "captured_at": stamp}
+            )
+            bundle["captured_at"] = stamp
+        bundle["http_requests"] = self.requests_made
 
     def _stable_universe(self, *, require_closed: bool, etf: bool = False) -> dict:
         try:

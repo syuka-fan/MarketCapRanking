@@ -2,7 +2,7 @@ from dataclasses import replace
 from datetime import date
 
 import pytest
-from test_yahoo import OTHER, bundle, quote
+from test_yahoo import NASDAQ, OTHER, bundle, quote
 
 from marketcap.models import DataError
 from marketcap.pipeline import run
@@ -126,7 +126,7 @@ def test_equity_and_etf_screeners_are_both_exhausted(tmp_path, settings, monkeyp
         return {"total": 2, "quotes": [quote("ETF" if offset == 0 else "NEXT", quoteType="ETF")]}
 
     monkeypatch.setattr(provider, "screen", screen)
-    monkeypatch.setattr(provider, "_text", lambda url: "directory")
+    monkeypatch.setattr(provider, "_text", lambda url: NASDAQ if "nasdaqlisted" in url else OTHER)
     monkeypatch.setattr("marketcap.providers.yahoo.fetch_supplements", lambda *args: {})
     result = provider.fetch_universe()
     assert calls == [(False, 0), (True, 0), (True, 1)]
@@ -157,7 +157,7 @@ def test_etf_retry_keeps_already_validated_stock_pages(tmp_path, settings, monke
         return next(etf_pages) if etf else {"total": 1, "quotes": [quote("ALPHA")]}
 
     monkeypatch.setattr(provider, "screen", screen)
-    monkeypatch.setattr(provider, "_text", lambda url: "directory")
+    monkeypatch.setattr(provider, "_text", lambda url: NASDAQ if "nasdaqlisted" in url else OTHER)
     monkeypatch.setattr("marketcap.providers.yahoo.fetch_supplements", lambda *args: {})
     monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
     assert len(provider.fetch_universe()["quotes"]) == 3
