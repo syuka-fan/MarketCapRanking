@@ -25,6 +25,8 @@ from marketcap.daily_history import (
     normalize_batch,
 )
 from marketcap.models import DataError, positive
+from marketcap.price_integrity import merge_prices, record, verify_document
+from marketcap.providers.price_provider import DailyHistory, IndependentPrices
 from marketcap.providers.yahoo import (
     YahooProvider,
     listing_identity,
@@ -39,7 +41,9 @@ PRICE_BASIS = "yahoo_daily_close_split_adjusted_not_dividend_adjusted"
 COLUMNS = ["company_name", "ticker", "close", "trade_date", "currency", "source", "price_basis"]
 
 
-def recent_closes(bundle: dict, target: date, expected_types=None, listings=None) -> dict[str, str]:
+def recent_closes(
+    bundle: dict, target: date, expected_types=None, listings=None, *, candidates=None
+) -> dict[str, str]:
     """Use dated regular quotes only; never use today's shares to infer yesterday's cap."""
     captured = datetime.fromisoformat(bundle["captured_at"])
     close_at = sessions(target, target)[target]
@@ -62,6 +66,11 @@ def recent_closes(bundle: dict, target: date, expected_types=None, listings=None
             day = traded.astimezone(NEW_YORK).date()
             if traded > captured:
                 continue
+            if any(
+                a.get("meta", {}).get("eventType") != "DIVIDEND"
+                for a in quote.get("corporateActions") or []
+            ):
+                continue
             if day == target and traded <= close_at + timedelta(seconds=60):
                 value = quote["regularMarketPrice"]
             elif (
@@ -72,7 +81,22 @@ def recent_closes(bundle: dict, target: date, expected_types=None, listings=None
                 value = quote["regularMarketPreviousClose"]
             else:
                 continue
-            values[quote["symbol"]] = str(positive(value, "regular close"))
+            price = str(positive(value, "regular close"))
+            if day != target or regular_session_open(captured):
+                if candidates is not None:
+                    candidates[quote["symbol"]] = {
+                        "trade_date": str(target),
+                        "close": price,
+                        "quote_date": str(day),
+                        "market_time": quote["regularMarketTime"],
+                        "currency": "USD",
+                        "exchange": quote.get("exchange"),
+                        "instrument_type": quote["quoteType"],
+                        "verification_state": "candidate",
+                        "evidence_type": "previous_close" if day != target else "late_observation",
+                    }
+                continue
+            values[quote["symbol"]] = price
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
     return values
@@ -231,7 +255,19 @@ class YahooDailyBatch:
         return chart
 
 
-def recover_held_bars(provider, history, current_listings, target, report, *, candidate, batches):
+def recover_held_bars(
+    provider,
+    history: DailyHistory,
+    current_listings,
+    target,
+    report,
+    *,
+    candidate,
+    batches,
+    current_quotes=None,
+    max_batches=None,
+    secondary: IndependentPrices | None = None,
+):
     """Use newly available dated daily bars with the held day's own listings and shares."""
     store = Store(provider.root)
     day = str(target)
@@ -239,6 +275,7 @@ def recover_held_bars(provider, history, current_listings, target, report, *, ca
     if not hold:
         return {}
     if candidate is None:
+        report.setdefault("unavailable_holds", []).append(day)
         return {}
     bundle = candidate["bundle"]
     evidence = bundle.get("closing_prices")
@@ -248,28 +285,46 @@ def recover_held_bars(provider, history, current_listings, target, report, *, ca
     known = {row["ticker"] for row in evidence["prices"]} | bundle.get(
         "subsequent_prices", {}
     ).keys()
+    queue_path = provider.root / "recovery" / f"{day}.json"
+    state = json.loads(queue_path.read_text()) if queue_path.exists() else {}
+    tries = state.get("tickers", {})
     pending = [
         ticker
         for ticker, reason in hold["missing"].items()
-        if reason == "wrong_date"
+        if reason in {"wrong_date", "late_quote"}
         and ticker not in known
         and ticker in selected
         and ticker in current_listings
         and listing_identity(listings[ticker]) == listing_identity(current_listings[ticker])
         and not selected[ticker].get("corporateActions")
+        and not (current_quotes or {}).get(ticker, {}).get("corporateActions")
     ]
-    if not pending:
-        return {}
+    unavailable = (
+        len(hold["missing"]) - len(pending) - hold.get("counts", {}).get("left_directory", 0)
+    )
+    issues = {}
+    stamped = report.get("attempted_at") or datetime.now(UTC).isoformat()
     types = {t: "ETF" if listings[t]["security_type"] == "ETF" else "EQUITY" for t in pending}
     recovered = {}
     conflicts = []
-    attempts = 0
+    attempted = set()
     needed = set(pending)
     for raw in batches:
         needed.difference_update(raw["tickers"])
-    remaining = sorted(needed)
+    protected = set(hold.get("missing_top", []))
+    remaining = sorted(
+        needed,
+        key=lambda t: (
+            t not in protected,
+            tries.get(t, {}).get("count", 0),
+            tries.get(t, {}).get("last_attempt_at", ""),
+            t,
+        ),
+    )
     for offset in range(0, len(remaining), BATCH_SIZE):
-        if not provider.budget.can_request():
+        if not provider.budget.can_request() or (
+            max_batches is not None and offset >= max_batches * BATCH_SIZE
+        ):
             break
         batch = remaining[offset : offset + BATCH_SIZE]
         payload = history.fetch(batch, target, target)
@@ -286,22 +341,45 @@ def recover_held_bars(provider, history, current_listings, target, report, *, ca
         key = hashlib.sha256(json_bytes(raw)).hexdigest()
         directory = provider.root / "close-requests" / f"{day}_{day}" / "follow-up"
         atomic_json(directory / f"{key}.json", raw)
-        attempts += len(subset)
-        values, _ = normalize_batch(
+        if attempted & subset:
+            raise DataError("Duplicate held ticker confirmation")
+        attempted.update(subset)
+        values, errors = normalize_batch(
             payload, batch, [target], expected_types=types, listings=listings
         )
+        for ticker in subset:
+            tries[ticker] = {
+                "count": tries.get(ticker, {}).get("count", 0) + 1,
+                "last_attempt_at": stamped,
+            }
+            if ticker in errors:
+                issues[ticker] = {
+                    ABSENT_DAY: "missing_daily_bar",
+                    NULL_CLOSE: "null_daily_close",
+                    NO_HISTORY: "no_history",
+                }.get(errors[ticker], errors[ticker])
         for ticker in sorted(subset.intersection(values)):
             prices = values[ticker]
             quote = selected[ticker]
             try:
                 original = positive(quote.get("regularMarketPrice"), "original quote")
             except DataError:
+                issues[ticker] = "invalid_original"
                 continue
             # Spark rounds some USD bars to cents. A split or any larger
             # disagreement requires new evidence, never a silent substitution.
             if abs(Decimal(prices[day]) - original) > Decimal("0.005"):
                 conflicts.append(ticker)
+                issues[ticker] = "price_conflict"
                 continue
+            if secondary is not None:
+                independent = secondary.lookup(target, listings[ticker])
+                if independent is not None and abs(Decimal(prices[day]) - independent) > Decimal(
+                    "0.005"
+                ):
+                    conflicts.append(ticker)
+                    issues[ticker] = "independent_price_conflict"
+                    continue
             recovered[ticker] = {
                 "ticker": ticker,
                 "company_name": listings[ticker]["display_name"],
@@ -311,18 +389,60 @@ def recover_held_bars(provider, history, current_listings, target, report, *, ca
                 "source": "yahoo",
                 "price_basis": PRICE_BASIS,
                 "instrument_type": types[ticker],
+                "listing": listing_identity(listings[ticker]),
+                "request": key,
+                "captured_at": fetched,
             }
             bundle.setdefault("later_closes", {})[ticker] = {"fetched_at": fetched, "request": key}
-    report["follow_up"] = {
+    if report.get("candidate_observation"):
+        # Only compare indications for the same session. Agreement never qualifies as a bar.
+        if report["end_date"] == day:
+            key = report["candidate_observation"]
+            packet = json.loads(
+                (
+                    provider.root / "price-evidence" / day / "observations" / f"{key}.json"
+                ).read_text()
+            )
+            indications = packet["quotes"]
+            matches = []
+            disagreements = []
+            for ticker in sorted(set(pending) & indications.keys()):
+                try:
+                    delta = abs(
+                        Decimal(indications[ticker]["close"])
+                        - positive(selected[ticker].get("regularMarketPrice"), "original price")
+                    )
+                except DataError:
+                    continue
+                (matches if delta <= Decimal("0.005") else disagreements).append(ticker)
+            report["indication_comparison"] = {
+                "trade_date": day,
+                "consistent": matches,
+                "conflicting": disagreements,
+            }
+    summary = {
         "trade_date": day,
-        "attempted": attempts,
+        "attempted": len(attempted),
         "recovered": len(recovered),
+        "unattempted": len(pending) - len(attempted),
+        "unresolved": len(pending) - len(recovered),
+        "excluded": unavailable,
         "conflicts": conflicts,
-        "remaining": len(pending) - attempts,
+        "issues": issues,
     }
+    report.setdefault("follow_up", summary)
+    report.setdefault("follow_ups", {})[day] = summary
+    atomic_json(
+        queue_path,
+        {
+            "last_attempt_at": stamped if attempted else state.get("last_attempt_at", ""),
+            "tickers": tries,
+            "result": summary,
+        },
+    )
     if recovered:
         bundle.setdefault("subsequent_prices", {}).update(recovered)
-        provider.follow_up = {
+        provider.follow_ups[day] = {
             "trade_date": day,
             "bundle": bundle,
             "revision": hold.get("candidate_revision"),
@@ -334,7 +454,12 @@ def save_prices(root, day, rows, report, tickers=None):
     """Merge a complete collection or a dated confirmation into that day's price file."""
     destination = root / "closing-prices" / f"{day}.json"
     old = json.loads(destination.read_text()) if destination.exists() else None
+    if old:
+        if old["trade_date"] != day:
+            raise DataError("Price file date mismatch")
+        verify_document(root, old)
     merged = {row["ticker"]: row for row in old["prices"]} if old else {}
+    accepted = merge_prices(root, day, merged, rows, report)
     if tickers is None:
         # Never claim today's listing set for a follow-up on a historical session.
         if not old:
@@ -343,21 +468,23 @@ def save_prices(root, day, rows, report, tickers=None):
         missing = sorted(set(old["missing_in_latest_fetch"]) - rows.keys())
     else:
         missing = sorted(set(tickers) - rows.keys())
-    merged.update(rows)
+    merged.update(accepted)
     document = {
         "trade_date": day,
         "price_basis": "see_individual_rows",
         "missing_tickers": sorted(set(tickers) - merged.keys()),
         "missing_in_latest_fetch": missing,
         "prices": [merged[t] for t in sorted(merged)],
+        **{k: old[k] for k in ("quarantined_revision", "restored_capture") if old and k in old},
     }
     if document == old:
-        return
+        return accepted
     if old:
         revision = hashlib.sha256(json_bytes(old)).hexdigest()
         atomic_json(root / "closing-prices" / "revisions" / day / f"{revision}.json", old)
     atomic_json(destination, document)
     report["updated_dates"].append(day)
+    return accepted
 
 
 def collect_market_closes(
@@ -377,7 +504,7 @@ def collect_market_closes(
     """
     now = now or datetime.now(UTC)
     provider.captured_closes = None
-    provider.follow_up = None
+    provider.follow_ups = {}
     cutoff = latest_completed(now)
     scheduled = start is None and end is None
     end = end or cutoff
@@ -412,7 +539,24 @@ def collect_market_closes(
         # A legacy hold may reference the previous close-status and universe.
         # Resolve it before this attempt replaces either file.
         follow_day = cutoff if regular_session_open(now) else previous_session(cutoff)
-        held_input = Store(root).load_candidate(str(follow_day)) if scheduled else None
+        store = Store(root)
+        holds = store.load_holds() if scheduled else {}
+
+        def order(label):
+            path = root / "recovery" / f"{label}.json"
+            last = json.loads(path.read_text())["last_attempt_at"] if path.exists() else ""
+            return (
+                not bool(holds[label].get("missing_top")),
+                last,
+                -date.fromisoformat(label).toordinal(),
+            )
+
+        queue = sorted((label for label in holds if label <= str(follow_day)), key=order)
+        legacy = {
+            label: store.load_candidate(label)
+            for label in queue
+            if not holds[label].get("candidate_revision")
+        }
         status_path = root / "close-status.json"
         atomic_json(status_path, report)
         if not days:
@@ -437,9 +581,28 @@ def collect_market_closes(
                 for ticker, row in listings.items()
             }
             daily = {str(day): {} for day in days}
+            candidates_intraday = {}
+            normalized = bundle
+            if coverage.get("corroborated_etfs"):
+                normalized = {
+                    **bundle,
+                    "quotes": [selected.get(q["symbol"], q) for q in bundle["quotes"]],
+                }
             quick = (
-                recent_closes(bundle, days[0], expected_types, listings) if len(days) == 1 else {}
+                recent_closes(
+                    normalized, days[0], expected_types, listings, candidates=candidates_intraday
+                )
+                if len(days) == 1
+                else {}
             )
+            if candidates_intraday:
+                report["unverified_quotes"] = len(candidates_intraday)
+                report["candidate_observation"] = record(
+                    root,
+                    str(days[0]),
+                    "observations",
+                    {"captured_at": bundle["captured_at"], "quotes": candidates_intraday},
+                )
             for ticker, close in quick.items():
                 if ticker in listings:
                     daily[str(days[0])][ticker] = {
@@ -467,8 +630,25 @@ def collect_market_closes(
                 and not regular_session_open(captured)
             )
 
+            # Intraday observations cannot replace even a single stored closing price.
+            saved = root / "closing-prices" / f"{cutoff}.json"
+            if scheduled and regular_session_open(captured) and saved.exists():
+                document = json.loads(saved.read_text())
+                verify_document(root, document)
+                if document["trade_date"] != str(cutoff):
+                    raise DataError("Mismatched stored trade date")
+                valid = daily[str(cutoff)]
+                for row in document["prices"]:
+                    ticker = row["ticker"]
+                    if (
+                        ticker in listings
+                        and row.get("verification_state") == "confirmed"
+                        and row.get("listing") == listing_identity(listings[ticker])
+                        and row.get("instrument_type") == expected_types[ticker]
+                    ):
+                        valid[ticker] = row
             if regular_session_open(captured) != regular_session_open(now):
-                held_input = None
+                queue = []
             batches = []
             if can_checkpoint:
                 shares_path = directory / "verified-shares.json"
@@ -523,7 +703,11 @@ def collect_market_closes(
 
             if can_checkpoint and daily[str(cutoff)]:
                 checkpoint()
-            pending = [ticker for ticker in tickers if ticker not in daily[str(days[0])]]
+            pending = [
+                ticker
+                for ticker in tickers
+                if ticker not in daily[str(days[0])] and ticker not in candidates_intraday
+            ]
             ranks = {}
             if scheduled:
                 store = Store(root)
@@ -533,9 +717,10 @@ def collect_market_closes(
                     pending.sort(key=lambda ticker: ranks.get(ticker, float("inf")))
             report["processed_tickers"] = len(tickers) - len(pending)
             report["reused_prices"] = (
-                report["processed_tickers"] - report["prices_from_regular_quotes"]
+                len(daily[str(days[0])]) - report["prices_from_regular_quotes"]
             )
             history = YahooDailyBatch(provider)
+            print(f"Validating {len(pending)} unresolved daily prices", flush=True)
             for offset in range(0, len(pending), BATCH_SIZE):
                 batch = pending[offset : offset + BATCH_SIZE]
                 key = hashlib.sha256(json_bytes(batch)).hexdigest()[:24]
@@ -543,6 +728,9 @@ def collect_market_closes(
                 if resume and path.exists():
                     payload = json.loads(path.read_text())["payload"]
                 else:
+                    if scheduled and not provider.budget.can_request():
+                        report["unattempted_batches"] = len(pending) - offset
+                        break
                     payload = history.fetch(batch, start, end)
                     raw = {
                         "tickers": batch,
@@ -550,7 +738,7 @@ def collect_market_closes(
                         "payload": payload,
                     }
                     atomic_json(path, raw)
-                    if held_input and follow_day == cutoff:
+                    if str(cutoff) in queue:
                         batches.append(raw)
                 values, errors = normalize_batch(
                     payload,
@@ -584,22 +772,31 @@ def collect_market_closes(
                     f"Closing prices: {report['processed_tickers']}/{len(tickers)} tickers",
                     flush=True,
                 )
-            if held_input:
-                target = follow_day
+            for pos, label in enumerate(queue):
+                target = date.fromisoformat(label)
+                quota = max(
+                    1, (provider.budget.limit - provider.budget.calls) // (len(queue) - pos)
+                )
+                print(f"Rechecking held date {label} ({pos + 1}/{len(queue)})", flush=True)
                 extra = recover_held_bars(
                     provider,
                     history,
                     listings,
                     target,
                     report,
-                    candidate=held_input,
-                    batches=batches,
+                    candidate=legacy[label] if label in legacy else store.load_candidate(label),
+                    batches=batches if target == cutoff else [],
+                    current_quotes=selected,
+                    max_batches=quota,
+                    secondary=provider.secondary_prices,
                 )
                 if extra and target != cutoff:
-                    save_prices(root, str(target), extra, report)
+                    accepted = save_prices(root, label, extra, report)
+                    if len(accepted) != len(extra):
+                        raise DataError(f"{label}: conflicting historical confirmation")
                 elif extra:
-                    daily[str(target)].update(extra)
-                    for ticker in extra:
+                    for ticker, row in extra.items():
+                        daily[label][ticker] = row
                         report["failed_tickers"].pop(ticker, None)
             # The batch requests always get first use of the shared HTTP budget.
             # pending is already ordered by the last confirmed ranking.
@@ -641,6 +838,11 @@ def collect_market_closes(
                 for ticker in candidates:
                     if not provider.budget.can_request():
                         break
+                    print(
+                        f"Individual daily bar {ticker}, requests "
+                        f"{provider.requests_made}/{provider.budget.limit}",
+                        flush=True,
+                    )
                     count = attempts.get(ticker, {}).get("count", 0)
                     report["chart_repeat_attempts" if count else "chart_first_attempts"] += 1
                     attempts[ticker] = {"count": count + 1, "result": "started"}
@@ -691,10 +893,14 @@ def collect_market_closes(
                     report["dated_chart"][ticker] = "recovered"
                     del report["failed_tickers"][ticker]
                     checkpoint()
+            report["completed_at"] = datetime.now(UTC).isoformat()
             for day, rows in daily.items():
-                missing = sorted(set(tickers) - rows.keys())
+                accepted = save_prices(root, day, rows, report, tickers)
+                if day in provider.follow_ups and report.get("price_conflicts", {}).get(day):
+                    raise DataError(f"{day}: conflicting historical confirmation")
+                daily[day] = accepted
+                missing = sorted(set(tickers) - accepted.keys())
                 report["missing_by_date"][day] = missing
-                save_prices(root, day, rows, report, tickers)
             report["counts_by_date"] = {day: len(rows) for day, rows in daily.items()}
             report["state"] = "partial" if any(report["missing_by_date"].values()) else "ok"
             report["completed_at"] = datetime.now(UTC).isoformat()
@@ -712,6 +918,7 @@ def collect_market_closes(
                     "trade_date": str(cutoff),
                     "universe_captured_at": bundle["captured_at"],
                     "verified_at": report["completed_at"],
+                    "price_conflicts": report.get("price_conflicts", {}).get(str(cutoff), []),
                     "batch_issues": report["batch_issues_by_date"].get(str(cutoff), {}),
                     "dated_chart": report["dated_chart"],
                     "prices": list(daily[str(cutoff)].values()),
@@ -748,6 +955,10 @@ def export_closes(root: Path, destination: Path) -> list[str]:
     writer = csv.DictWriter(stream, fieldnames=COLUMNS, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     for path in paths:
-        writer.writerows(json.loads(path.read_text())["prices"])
+        document = json.loads(path.read_text())
+        if document["trade_date"] != path.stem:
+            raise DataError("Closing prices document date mismatch")
+        verify_document(root, document)
+        writer.writerows(document["prices"])
     (destination / "close-history.csv").write_text(stream.getvalue(), encoding="utf-8")
     return [path.stem for path in paths]

@@ -238,13 +238,29 @@ def run(
             if target_start > target_end:
                 raise DataError("Start date must be on or before end date")
             targets = list(sessions(target_start, target_end))
-            if daily_update and getattr(provider, "follow_up", None):
-                prior = date.fromisoformat(provider.follow_up["trade_date"])
-                if prior < latest:
-                    targets.insert(0, prior)
+            if daily_update:
+                targets = sorted(
+                    {
+                        *targets,
+                        *(
+                            date.fromisoformat(d)
+                            for d in getattr(provider, "follow_ups", {})
+                            if d < str(latest)
+                        ),
+                    }
+                )
             status["unrecoverable_dates"] = []
             for day in targets:
                 update_latest = daily_update and day == latest
+                if (
+                    day in dates
+                    and str(day) not in holds
+                    and provider.name == "yahoo"
+                    and store.load(day).get("coverage", {}).get("recovery")
+                ):
+                    # A replay of the earlier, incomplete screener would undo a sealed repair.
+                    status.setdefault("preserved_recoveries", []).append(str(day))
+                    continue
                 if day in dates and str(day) not in holds and not refresh and not update_latest:
                     continue
                 if (

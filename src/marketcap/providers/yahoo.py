@@ -28,6 +28,7 @@ from yfinance.data import YfData
 from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
 from marketcap.continuity import RankingHeld, check_candidate
 from marketcap.daily_history import EXCHANGES, archived_batch_issues, normalize_batch
+from marketcap.instrument_validation import corroborated_etf
 from marketcap.models import DataError, Settings, positive
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
 from marketcap.storage import Store, atomic_json
@@ -69,6 +70,7 @@ class RequestBudget:
         self.interval = 60 / settings.requests_per_minute
         self.calls = 0
         self.last = 0.0
+        self.started = time.monotonic()
         self.stop_reason = None
         self.network_retries = settings.network_retries
         self.network_retry_limit = settings.max_network_retries_per_run
@@ -87,6 +89,13 @@ class RequestBudget:
         time.sleep(max(0, self.interval - (time.monotonic() - self.last)))
         self.last = time.monotonic()
         self.calls += 1
+        if self.calls % 10 == 0:
+            print(
+                f"{datetime.now(UTC).isoformat()} requests {self.calls}/{self.limit}, "
+                f"{self.limit - self.calls} remaining, retries {self.network_retries_used}, "
+                f"elapsed {time.monotonic() - self.started:.0f}s",
+                flush=True,
+            )
 
 
 class BudgetSession(requests.Session):
@@ -433,10 +442,14 @@ def _select_universe(bundle: dict, settings: Settings):
     if captured.tzinfo is None:
         raise DataError("Universe capture time must include a timezone")
     shares, rejected = listing_shares(bundle, listings, captured)
+    resolved = []
     valid_times = {}
     for ticker, quote in selected.items():
         if ticker in shares:
             selected[ticker] = {**quote, **shares[ticker]}
+            if corroborated_etf(quote, listings[ticker], reference.get(ticker, {}), shares[ticker]):
+                selected[ticker].update(quoteType="ETF", original_quote_type="EQUITY")
+                resolved.append(ticker)
         else:
             stamp = quote.get("shares_captured_at", bundle["captured_at"])
             if stamp not in valid_times:
@@ -470,6 +483,8 @@ def _select_universe(bundle: dict, settings: Settings):
         "quoted_eligible": len(selected),
         "unquoted_tickers": sorted(eligible - selected.keys()),
     }
+    if resolved:
+        coverage["corroborated_etfs"] = sorted(resolved)
     coverage["rejected_share_evidence"] = rejected
     if bundle.get("quote_batches"):
         coverage.update(additional_quotes=added, additional_shares=filled)
@@ -581,7 +596,8 @@ class YahooProvider:
         self.captured_closes = None
         self.force_live_day = None
         self.screener_issues = []
-        self.follow_up = None
+        self.follow_ups = {}
+        self.secondary_prices = None
 
     @property
     def requests_made(self):
@@ -673,6 +689,7 @@ class YahooProvider:
                 http_requests=self.requests_made,
             )
         if set(self.settings.security_types) & {"ADR", "ETF"}:
+            print("Collecting directories and qualified share counts", flush=True)
             equities.update(
                 fetch_supplements(
                     self.budget, "ETF" in self.settings.security_types, self.settings.max_retries
@@ -681,6 +698,7 @@ class YahooProvider:
             equities.update(
                 captured_at=datetime.now(UTC).isoformat(), http_requests=self.requests_made
             )
+            print("Checking missing share counts and quotes", flush=True)
             self.fill_quote_gaps(equities)
         return equities
 
@@ -849,7 +867,11 @@ class YahooProvider:
                     )
                 seen.add(symbol)
             quotes.extend(page)
-            print(f"Yahoo universe: {len(quotes)}/{expected} tickers", flush=True)
+            print(
+                f"Yahoo {screener}: {len(quotes)}/{expected} tickers, "
+                f"requests {self.requests_made}/{self.budget.limit}",
+                flush=True,
+            )
         if len(quotes) != expected:
             raise UniverseChanged(f"Yahoo {screener} returned {len(quotes)}/{expected} rows")
         return {"reported_total": expected, "reported_totals": reported_totals, "quotes": quotes}
@@ -906,12 +928,10 @@ class YahooProvider:
         store = Store(self.root)
         live = self.force_live_day == day
         candidate = None if live else store.load_candidate(day)
-        if self.follow_up and self.follow_up["trade_date"] == day:
-            if self.follow_up["revision"] != store.load_holds().get(day, {}).get(
-                "candidate_revision"
-            ):
+        if follow_up := self.follow_ups.get(day):
+            if follow_up["revision"] != store.load_holds().get(day, {}).get("candidate_revision"):
                 raise DataError("Held candidate changed during daily history lookup")
-            bundle = self.follow_up["bundle"]
+            bundle = follow_up["bundle"]
             live = True
         elif candidate:
             bundle = candidate["bundle"]
@@ -948,11 +968,14 @@ class YahooProvider:
                 raise DataError("Duplicate ticker in closing price evidence")
         if bundle.get("subsequent_prices"):
             self._validate_follow_up(bundle, selected, listings, closing_prices)
+        conflicts = set((evidence or {}).get("price_conflicts", []))
         excluded = []
         validated = {}
         for ticker, quote in selected.items():
             try:
                 listing = listings[ticker]
+                if ticker in conflicts:
+                    raise DataError(f"{ticker}: price_conflict")
                 validate_listing(quote, listing)
                 daily_close = closing_prices.get(ticker)
                 if daily_close is not None:
@@ -1058,6 +1081,20 @@ class YahooProvider:
         selected = validated
         if not selected:
             raise DataError("No eligible common stocks in Yahoo's listing coverage")
+        if date.fromisoformat(day) in store.dates():
+            previous = store.load(date.fromisoformat(day))
+            changes = [
+                r["ticker"]
+                for r in previous["prices"]
+                if r["ticker"] in selected
+                and Decimal(r["close"]) != Decimal(str(selected[r["ticker"]]["regularMarketPrice"]))
+            ]
+            if changes or conflicts:
+                atomic_json(
+                    self.root / "inspection" / "ranking-conflicts" / f"{day}.json",
+                    {"tickers": sorted(set(changes) | conflicts), "capture": bundle},
+                )
+                raise DataError(f"{day}: price conflict with confirmed ranking")
         # A durable capture is also the only supported source for historical recovery.
         atomic_json(path, bundle)
         self.bundle = bundle

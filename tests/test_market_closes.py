@@ -70,7 +70,9 @@ def test_dated_previous_close_ignores_intraday_afterhours_and_missing_shares():
             sharesOutstanding=None,
         )
     ]
-    assert recent_closes(data, date(2026, 9, 30)) == {"ALPHA": "12"}
+    candidates = {}
+    assert recent_closes(data, date(2026, 9, 30), candidates=candidates) == {}
+    assert candidates["ALPHA"]["close"] == "12"
     data["quotes"][0]["regularMarketTime"] = 1790629200  # Older session, not September 30.
     assert recent_closes(data, date(2026, 9, 30)) == {}
     data["captured_at"] = "2026-09-30T15:00:00+00:00"
@@ -124,14 +126,14 @@ def test_daily_rereads_only_last_session_and_preserves_old_dates(
     collect_market_closes(provider, start=date(2026, 9, 29), now=now, bundle=data)
     older = (tmp_path / "closing-prices/2026-09-29.json").read_bytes()
     value[0] = 12
-    collect_market_closes(provider, now=now, bundle=data)
+    result = collect_market_closes(provider, now=now, bundle=data)
     assert calls[-1] == (date(2026, 9, 30), date(2026, 9, 30))
     assert (tmp_path / "closing-prices/2026-09-29.json").read_bytes() == older
     assert (
         json.loads((tmp_path / "closing-prices/2026-09-30.json").read_text())["prices"][0]["close"]
-        == "12"
+        == "10"
     )
-    assert len(list((tmp_path / "closing-prices/revisions/2026-09-30").glob("*.json"))) == 1
+    assert result["price_conflicts"]["2026-09-30"] == ["ALPHA", "ALPHB", "BETA"]
     calls_before = len(calls)
     collect_market_closes(provider, now=now, bundle=data)
     assert len(calls) == calls_before + 1  # No network skip for an already saved date.
@@ -175,9 +177,7 @@ def test_failure_keeps_prices_and_explicit_resume_reuses_saved_batches(
     assert report["missing_by_date"]["2026-09-29"] == ["ALPHA", "ALPHB", "BETA"]
 
 
-def test_daily_rank_refresh_fetches_live_even_when_archive_exists(
-    tmp_path, settings, now, monkeypatch
-):
+def test_daily_rank_refresh_quarantines_price_conflict(tmp_path, settings, now, monkeypatch):
     provider = YahooProvider(settings, tmp_path)
     monkeypatch.setattr(provider, "fetch_bundle", lambda day: bundle())
     run(provider, settings, tmp_path, now=now)
@@ -185,12 +185,13 @@ def test_daily_rank_refresh_fetches_live_even_when_archive_exists(
     data["quotes"][0]["regularMarketPrice"] = 11
     fresh = YahooProvider(settings, tmp_path)
     monkeypatch.setattr(fresh, "fetch_bundle", lambda day: data)
-    run(fresh, settings, tmp_path, now=now)
+    with pytest.raises(DataError, match="price conflict"):
+        run(fresh, settings, tmp_path, now=now)
     row = next(
         row for row in Store(tmp_path).load(date(2026, 9, 30))["prices"] if row["ticker"] == "ALPHA"
     )
-    assert row["close"] == "11"
-    assert len(list((tmp_path / "snapshots/2026-09-30/revisions").iterdir())) == 2
+    assert row["close"] == "10"
+    assert len(list((tmp_path / "snapshots/2026-09-30/revisions").iterdir())) == 1
 
 
 def test_future_request_rejected_before_network(tmp_path, settings, now, monkeypatch):
@@ -387,8 +388,9 @@ def test_cli_intraday_always_saves_previous_close_before_optional_live_quotes(
     monkeypatch.setattr(sys, "argv", argv)
     assert cli.main() == 0
     prices = json.loads((tmp_path / "closing-prices/2026-09-30.json").read_text())["prices"]
-    assert len(prices) == 3
-    assert {row["close"] for row in prices} == {"10"}
+    assert prices == []
+    proof = next((tmp_path / "price-evidence/2026-09-30/observations").glob("*.json"))
+    assert {r["close"] for r in json.loads(proof.read_text())["quotes"].values()} == {"10"}
     assert Store(tmp_path).dates() == []  # Current shares never enter historical caps.
     assert calls == [1]  # The current capture is shared, not fetched a second time.
     if provisional:
@@ -397,7 +399,9 @@ def test_cli_intraday_always_saves_previous_close_before_optional_live_quotes(
         assert {row["close"] for row in live["prices"]} == {"11"}
     else:
         assert not (tmp_path / "provisional.json").exists()
-    assert json.loads((tmp_path / "status.json").read_text())["closing_prices"]["state"] == "ok"
+    assert (
+        json.loads((tmp_path / "status.json").read_text())["closing_prices"]["state"] == "partial"
+    )
 
 
 def test_partial_session_retries_only_unverified_and_holds_until_recovery(

@@ -126,8 +126,8 @@ def main() -> int:
                 return 0
             is_open = regular_session_open(datetime.now(UTC))
             if args.allow_provisional and not (args.start or args.end or args.refresh) and is_open:
-                if provider.follow_up:
-                    day = date.fromisoformat(provider.follow_up["trade_date"])
+                for label in sorted(provider.follow_ups):
+                    day = date.fromisoformat(label)
                     closed = run(
                         provider, settings, args.data_dir, start=day, end=day, archives_only=True
                     )

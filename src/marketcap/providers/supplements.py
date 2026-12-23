@@ -107,6 +107,8 @@ def _read_units(request, columns, filters):
         if not page.get("data"):
             raise DataError("Ticker shares pagination ended early")
         rows.extend(page["data"])
+        label = "ETF" if columns == ETF_COLUMNS else "stock/ADR"
+        print(f"{label} shares {len(rows)}/{total}", flush=True)
     return {
         "columns": columns,
         "totalCount": total,
