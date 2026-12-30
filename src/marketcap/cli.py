@@ -125,12 +125,14 @@ def main() -> int:
                 print(json.dumps(prices, ensure_ascii=False))
                 return 0
             is_open = regular_session_open(datetime.now(UTC))
+            deferred = dict((prices or {}).get("deferred_recoveries", {}))
             if args.allow_provisional and not (args.start or args.end or args.refresh) and is_open:
                 for label in sorted(provider.follow_ups):
                     day = date.fromisoformat(label)
                     closed = run(
                         provider, settings, args.data_dir, start=day, end=day, archives_only=True
                     )
+                    deferred.update(closed.get("deferred_recoveries", {}))
                     if closed.get("collection_failures"):
                         print(json.dumps(closed, ensure_ascii=False))
                         return 1
@@ -147,6 +149,9 @@ def main() -> int:
                 )
             if prices:
                 result["closing_prices"] = prices
+                deferred.update(result.get("deferred_recoveries", {}))
+                if deferred:
+                    result["deferred_recoveries"] = deferred
                 # Missing historical share counts are expected during price backfills.
                 # Keep the precise missing ranking dates without inventing caps.
                 if result["state"] == "incomplete" and result.get("unrecoverable_dates"):

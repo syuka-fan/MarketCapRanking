@@ -30,6 +30,7 @@ from marketcap.continuity import RankingHeld, check_candidate
 from marketcap.daily_history import EXCHANGES, archived_batch_issues, normalize_batch
 from marketcap.instrument_validation import corroborated_etf
 from marketcap.models import DataError, Settings, positive
+from marketcap.price_integrity import RankingConflict, reconcile_ranking
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
 from marketcap.storage import Store, atomic_json
 
@@ -789,8 +790,11 @@ class YahooProvider:
                 return self._fetch_pages(require_closed, etf, exchange, **scan)
             except UniverseChanged as exc:
                 remaining = self.settings.max_retries - attempt
-                if not remaining or self.budget.stop_reason:
+                if not remaining or not self.budget.can_request():
                     raise
+                if exchange and isinstance(exc, (ExchangeMismatch, DuplicateTicker)):
+                    # Requery only this partition with fresh page boundaries.
+                    scan = {"size": 200 if attempt % 2 == 0 else 150}
                 if exchange is None and isinstance(exc, DuplicateTicker):
                     if remaining == 1 or "size" in scan:
                         raise
@@ -1077,6 +1081,15 @@ class YahooProvider:
             self.coverage["later_closes"] = sorted(later)
             for ticker in later:
                 self.coverage.get("history_errors", {}).pop(ticker, None)
+        target = date.fromisoformat(day)
+        if store.has_snapshot(target):
+            reconcile_ranking(store.load(target), validated, conflicts, self.coverage)
+            if conflicts:
+                atomic_json(
+                    self.root / "inspection" / "ranking-conflicts" / f"{day}.json",
+                    {"tickers": sorted(conflicts), "capture": bundle},
+                )
+                raise RankingConflict(f"{day}: price conflict with confirmed ranking")
         try:
             check_candidate(Store(self.root), day, set(validated), self.coverage, self.settings)
         except RankingHeld as exc:
@@ -1091,26 +1104,15 @@ class YahooProvider:
                 f"minimum {c['minimum']:.2%}, shortfall {c['shortfall']})"
                 for name, c in checks.items()
             )
-            raise DataError(f"{day}: incomplete market coverage: {detail}")
+            error = RankingConflict if follow_up else DataError
+            raise error(f"{day}: incomplete market coverage: {detail}")
         selected = validated
         if not selected:
             raise DataError("No eligible common stocks in Yahoo's listing coverage")
-        if date.fromisoformat(day) in store.dates():
-            previous = store.load(date.fromisoformat(day))
-            changes = [
-                r["ticker"]
-                for r in previous["prices"]
-                if r["ticker"] in selected
-                and Decimal(r["close"]) != Decimal(str(selected[r["ticker"]]["regularMarketPrice"]))
-            ]
-            if changes or conflicts:
-                atomic_json(
-                    self.root / "inspection" / "ranking-conflicts" / f"{day}.json",
-                    {"tickers": sorted(set(changes) | conflicts), "capture": bundle},
-                )
-                raise DataError(f"{day}: price conflict with confirmed ranking")
         # A durable capture is also the only supported source for historical recovery.
-        atomic_json(path, bundle)
+        # The pipeline checks the next published day before committing a follow-up.
+        if not follow_up or self.force_live_day == day:
+            atomic_json(path, bundle)
         self.bundle = bundle
         self._quotes = selected
         self._listings = listings

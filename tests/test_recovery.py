@@ -347,7 +347,10 @@ def test_follow_up_requires_dated_bar_and_uses_held_share_counts(
         replay(tmp_path, DAY, settings, follow_now, True)
 
 
-def test_next_session_rechecks_held_date_before_new_ranking(tmp_path, settings, now, monkeypatch):
+@pytest.mark.parametrize("issue", [None, "network", "price_file", "ranking"])
+def test_next_session_rechecks_held_date_before_new_ranking(
+    tmp_path, settings, now, monkeypatch, issue
+):
     from datetime import UTC
 
     next_day = date(2026, 10, 1)
@@ -380,21 +383,58 @@ def test_next_session_rechecks_held_date_before_new_ranking(tmp_path, settings, 
             "missing_in_latest_fetch": ["ALPHA"],
         },
     )
+    store = Store(tmp_path)
+    if issue == "price_file":
+        from marketcap.market_closes import save_prices
+
+        row = closing_evidence(data)["prices"][0]
+        save_prices(
+            tmp_path,
+            str(DAY),
+            {"ALPHA": row},
+            {"updated_dates": [], "attempted_at": str(now)},
+            ["ALPHA"],
+        )
+    if issue == "ranking":
+        # A withheld snapshot is still authoritative even though it is not public.
+        original = bundle()
+        original["quotes"][0]["regularMarketPrice"] = 12
+        holds = store.load_holds()
+        store.save_holds({})
+        archive(tmp_path, DAY, original)
+        replay(tmp_path, DAY, settings, now)
+        holds[str(DAY)]["withhold_existing"] = True
+        store.save_holds(holds)
+    before = store.load_holds()
     current = bundle()
     current.update(trade_date=str(next_day), captured_at=after.isoformat())
     for row in current["quotes"]:
         row["regularMarketTime"] += 86400
         row["sharesOutstanding"] = 999
     newer = YahooProvider(settings, tmp_path)
-    monkeypatch.setattr(
-        YahooDailyBatch, "fetch", lambda self, tickers, start, end: history(tickers, [end])
-    )
+
+    def fetch(self, tickers, start, end):
+        if issue == "network" and end == DAY:
+            raise DataError("temporary network failure")
+        return history(tickers, [end])
+
+    monkeypatch.setattr(YahooDailyBatch, "fetch", fetch)
     report = collect_market_closes(newer, now=after, bundle=current)
-    assert report["follow_up"]["recovered"] == 1
+    if issue != "network":
+        assert report["follow_up"]["recovered"] == 1
     monkeypatch.setattr(
         newer, "fetch_bundle", lambda day: {**current, "closing_prices": newer.captured_closes}
     )
     status = run(newer, settings, tmp_path, now=after)
+    if issue:
+        assert status["state"] == "ok"
+        assert status["updated_dates"] == [str(next_day)]
+        assert str(DAY) in (status if issue == "ranking" else report)["deferred_recoveries"]
+        assert store.load_holds() == before
+        assert store.load(next_day)["coverage"]["continuity"]["baseline"] == str(PRIOR)
+        if issue == "ranking":
+            assert json.loads((tmp_path / f"bundles/{DAY}.json").read_text()) == original
+        return
     assert status["updated_dates"] == [str(DAY), str(next_day)]
     assert Store(tmp_path).load(next_day)["coverage"]["continuity"]["baseline"] == str(DAY)
     assert Store(tmp_path).load_holds() == {}
@@ -490,3 +530,40 @@ def test_targeted_quotes_only_for_intraday_with_verified_shares(settings):
         "captured_at"
     ]
     assert "ALPHA" not in select_universe(data, settings)[0]
+
+
+def test_hidden_snapshot_keeps_close_and_cap_without_rewriting_capture(
+    tmp_path, settings, now, monkeypatch
+):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from verify_integrity import check_revision
+
+    original = bundle()
+    original["quotes"][0].update(regularMarketPrice=31.4, sharesOutstanding=1000000)
+    archive(tmp_path, DAY, original)
+    replay(tmp_path, DAY, settings, now)
+    store = Store(tmp_path)
+    previous = store.load(DAY)
+    observed = bundle()
+    observed["quotes"][0].update(regularMarketPrice=31.399999618530273, sharesOutstanding=1000000)
+    revision = store.save_candidate(str(DAY), observed, {})
+    store.save_holds({str(DAY): {"withhold_existing": True, "candidate_revision": revision}})
+    assert store.dates() == []
+    replay(tmp_path, DAY, settings, now)
+    assert store.dates() == [DAY]
+    snapshot = store.load(DAY)
+    assert next(r for r in snapshot["prices"] if r["ticker"] == "ALPHA")["close"] == "31.4"
+    assert snapshot["rankings"][0]["market_cap_usd"] == "31400000.00"
+    assert json.loads((tmp_path / f"bundles/{DAY}.json").read_text()) == observed
+    assert replay(tmp_path, DAY, settings, now, True)["state"] == "unchanged"
+
+    check_revision(store, DAY, previous, settings)
+    # An otherwise valid revision that persists the expanded float must still fail.
+    next(row for row in snapshot["prices"] if row["ticker"] == "ALPHA")["close"] = (
+        "31.399999618530273"
+    )
+    store.save(snapshot, {})
+    with pytest.raises(DataError, match="changed price ALPHA"):
+        check_revision(store, DAY, previous, settings)

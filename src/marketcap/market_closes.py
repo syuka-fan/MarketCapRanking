@@ -327,7 +327,15 @@ def recover_held_bars(
         ):
             break
         batch = remaining[offset : offset + BATCH_SIZE]
-        payload = history.fetch(batch, target, target)
+        try:
+            payload = history.fetch(batch, target, target)
+        except DataError as exc:
+            # Only an optional network lookup can be deferred. Corrupt proofs,
+            # malformed archives and failures on the requested date still abort.
+            if day >= report.get("end_date", day):
+                raise
+            report.setdefault("deferred_recoveries", {})[day] = str(exc)
+            return {}
         batches.append(
             {"tickers": batch, "payload": payload, "fetched_at": datetime.now(UTC).isoformat()}
         )
@@ -461,6 +469,9 @@ def save_prices(root, day, rows, report, tickers=None):
     merged = {row["ticker"]: row for row in old["prices"]} if old else {}
     accepted = merge_prices(root, day, merged, rows, report)
     if tickers is None:
+        if len(accepted) != len(rows):
+            # Keep conflict evidence but do not partially commit this repair.
+            return {}
         # Never claim today's listing set for a follow-up on a historical session.
         if not old:
             raise DataError(f"{day}: cannot merge confirmations without original price file")
@@ -793,7 +804,10 @@ def collect_market_closes(
                 if extra and target != cutoff:
                     accepted = save_prices(root, label, extra, report)
                     if len(accepted) != len(extra):
-                        raise DataError(f"{label}: conflicting historical confirmation")
+                        provider.follow_ups.pop(label, None)
+                        report.setdefault("deferred_recoveries", {})[label] = (
+                            "conflicting historical confirmation"
+                        )
                 elif extra:
                     for ticker, row in extra.items():
                         daily[label][ticker] = row

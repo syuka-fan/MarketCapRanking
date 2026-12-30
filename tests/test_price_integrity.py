@@ -139,3 +139,39 @@ def test_archived_additions_require_dated_evidence(settings, price, event, accep
     assert ("ALPHA" in result) == accepted
     with pytest.raises(DataError, match="duplicate"):
         historical_rows(data, settings, day, [packet, packet], {"ALPHA"})
+
+
+@pytest.mark.parametrize(
+    "prior,observed",
+    [
+        ("31.4", "31.399999618530273"),
+        ("24.08", "24.079999923706055"),
+        ("28.72", "28.719999313354492"),
+    ],
+)
+def test_yahoo_binary32_close_keeps_first_record(tmp_path, prior, observed):
+    save(tmp_path, prior)
+    report = save(tmp_path, observed)
+    assert report["updated_dates"] == []
+    assert not report.get("price_conflicts")
+    assert report["precision_adjustments"][DAY]["ABC"] == {"observed": observed, "applied": prior}
+    assert (
+        json.loads((tmp_path / f"closing-prices/{DAY}.json").read_text())["prices"][0]["close"]
+        == prior
+    )
+
+
+@pytest.mark.parametrize(
+    "prior,observed",
+    [
+        ("31.4", "31.41"),
+        ("31.4", "31.399999618530274"),
+        ("0.001", "0.001001"),
+        ("1000000.01", "1000000"),
+        ("1000000.001", "1000000"),
+        ("31.40000001", "31.399999618530273"),
+    ],
+)
+def test_genuine_changes_stay_conflicts(tmp_path, prior, observed):
+    save(tmp_path, prior)
+    assert save(tmp_path, observed)["price_conflicts"][DAY] == ["ABC"]

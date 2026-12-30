@@ -17,6 +17,7 @@ from marketcap.continuity import (
 )
 from marketcap.identity import identify
 from marketcap.models import DataError, Security, Settings, positive
+from marketcap.price_integrity import RankingConflict
 from marketcap.providers import Provider
 from marketcap.ranking import rank_instruments
 from marketcap.storage import Store, atomic_json
@@ -70,7 +71,7 @@ def collect_day(
             try:
                 value = fetch()
                 validate(value)
-            except RankingHeld:
+            except (RankingHeld, RankingConflict):
                 raise
             except (DataError, OSError, ValueError, KeyError) as exc:
                 if not refresh and (cache_dir / "universe.json").is_file():
@@ -278,6 +279,7 @@ def run(
                     continue
                 if update_latest and hasattr(provider, "refresh_latest"):
                     provider.refresh_latest(str(day))
+                follow_up = str(day) in getattr(provider, "follow_ups", {}) and not update_latest
                 try:
                     snapshot, raw = collect_day(
                         provider, settings, store, day, now, refresh or update_latest
@@ -290,10 +292,20 @@ def run(
                             snapshot.get("coverage"),
                             settings,
                         )
+                except RankingConflict as exc:
+                    if not follow_up:
+                        raise
+                    status.setdefault("deferred_recoveries", {})[str(day)] = str(exc)
+                    continue
                 except RankingHeld as exc:
                     decision = exc.comparison.copy()
                     if shortfalls := decision.get("coverage_shortfalls"):
-                        status.setdefault("collection_failures", {})[exc.day] = shortfalls
+                        if follow_up:
+                            status.setdefault("deferred_recoveries", {})[exc.day] = (
+                                f"coverage shortfalls: {shortfalls}"
+                            )
+                        else:
+                            status.setdefault("collection_failures", {})[exc.day] = shortfalls
                     if holds.get(exc.day, {}).get("withhold_existing"):
                         decision["withhold_existing"] = True
                     elif day in dates and decision["baseline"]:
@@ -308,8 +320,29 @@ def run(
                     # Publish the hold and the visibility of the old revision atomically.
                     holds[exc.day] = decision
                     store.save_holds(holds)
-                    status.setdefault("held_dates", []).append(exc.day)
+                    if not follow_up:
+                        status.setdefault("held_dates", []).append(exc.day)
+                    else:
+                        status.setdefault("deferred_recoveries", {}).setdefault(exc.day, str(exc))
                     continue
+                if follow_up:
+                    # Stage the candidate in memory. A new baseline must not
+                    # invalidate the next already published ranking.
+                    following = next((d for d in store.dates() if d > day), None)
+                    if following:
+                        successor = store.load(following)
+                        comparison = compare_ranking(
+                            snapshot,
+                            {r["ticker"] for r in successor["rankings"]},
+                            successor["coverage"],
+                            settings,
+                        )
+                        if comparison["held"]:
+                            status.setdefault("deferred_recoveries", {})[str(day)] = (
+                                f"unsafe continuity with {following}"
+                            )
+                            continue
+                    atomic_json(root / "bundles" / f"{day}.json", provider.bundle)
                 if not frozen_clock:
                     snapshot["collected_at"] = datetime.now(UTC).isoformat()
                 if store.save(snapshot, raw):

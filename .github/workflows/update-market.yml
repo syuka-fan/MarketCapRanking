@@ -42,6 +42,7 @@ jobs:
       target_dates: ${{ steps.summary.outputs.target_dates }}
       ranking_state: ${{ steps.summary.outputs.ranking_state }}
       collection_outcome: ${{ steps.collect.outcome }}
+      integrity_outcome: ${{ steps.integrity.outcome }}
       publication_id: ${{ steps.verify.outputs.publication_id }}
       ranking_date: ${{ steps.verify.outputs.ranking_date }}
     steps:
@@ -94,6 +95,7 @@ jobs:
           esac
           echo "decision=$decision" >> "$GITHUB_OUTPUT"
           if [[ "$decision" == held ]]; then echo "::warning::Ranking held for quality checks"; fi
+          if [[ "$decision" == partial ]]; then echo "::warning::Partial ranking update"; fi
           if [[ "$decision" == error ]]; then exit 1; fi
       - name: Check immutable prices, evidence and ranking revisions
         id: integrity
@@ -119,6 +121,13 @@ jobs:
           policy = json.loads(Path('config/settings.json').read_text())
           target = None
           ranking_state = "unavailable"
+          def adjustments(label, rows):
+              if rows:
+                  summary.write(f"- {label} preserved original closes ({len(rows)})\n")
+                  for ticker, values in sorted(rows.items()):
+                      summary.write(f"  - `{ticker}` observed `{values['observed']}`, "
+                                    f"applied `{values['applied']}`\n")
+
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               for filename in ('close-status.json', 'status.json'):
                   path = root / filename
@@ -126,10 +135,15 @@ jobs:
                       continue
                   status = json.loads(path.read_text())
                   if filename == 'status.json':
+                      for day, reason in status.get('deferred_recoveries', {}).items():
+                          print(f"::warning::Historical recovery deferred for {day}")
+                          summary.write(f"- Deferred recovery {day} — `{reason}`\n")
                       ranking_state = status['state']
                       if ranking_state == 'ok':
                           ranking_state = 'confirmed'
                   if filename == 'close-status.json':
+                      for day, rows in status.get('precision_adjustments', {}).items():
+                          adjustments(f"{day} price file", rows)
                       start, end = status['start_date'], status['end_date']
                       target = end if start == end else f'{start} through {end}'
                       chart = Counter(status.get('dated_chart', {}).values())
@@ -175,6 +189,7 @@ jobs:
                   if path.stat().st_mtime_ns < started:
                       continue
                   coverage = json.loads(path.read_text())
+                  adjustments(f"{path.stem} ranking", coverage.get("precision_adjustments"))
                   if coverage.get('additional_shares'):
                       summary.write(f"- {path.stem} additional share counts: {len(coverage['additional_shares'])}\n")
                   if comparison := coverage.get('continuity'):
@@ -263,6 +278,7 @@ jobs:
     steps:
       - name: Report collection or deployment failure
         env:
+          INTEGRITY: ${{ needs.collect.outputs.integrity_outcome }}
           COLLECT_JOB: ${{ needs.collect.result }}
           DECISION: ${{ needs.collect.outputs.ranking_state }}
           COLLECT_STEP: ${{ needs.collect.outputs.collection_outcome }}
@@ -276,6 +292,7 @@ jobs:
           DEPLOY_JOB: ${{ needs.deploy.result }}
         run: |
           {
+            echo "- Integrity check: ${INTEGRITY:-skipped}"
             echo "- Collection step: ${COLLECT_STEP:-skipped}"
             echo "- Ranking decision: ${DECISION:-error} (target: ${TARGET_DATES:-unknown})"
             echo "- Latest validated ranking in artifact: ${ARTIFACT_DATE:-unavailable}"
@@ -287,6 +304,11 @@ jobs:
               echo "- Verified public publication ID: $LIVE_ID"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$INTEGRITY" == failure ]]; then
+            echo "::error::integrity_error — data persistence and publication blocked"
+          elif [[ "$DEPLOY_JOB" == failure ]]; then
+            echo "::error::deployment_error — check Pages deployment and live verification"
+          fi
           test "$COLLECT_JOB" = success
           test "$COLLECT_STEP" = success
           test -n "$DECISION"

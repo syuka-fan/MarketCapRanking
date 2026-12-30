@@ -66,6 +66,10 @@ class Store:
             if not holds.get(p.parent.name, {}).get("withhold_existing")
         )
 
+    def has_snapshot(self, day: date) -> bool:
+        """A withheld revision is still binding for price integrity."""
+        return (self.root / "snapshots" / day.isoformat() / "current.json").is_file()
+
     def load(self, day: date) -> dict:
         directory = self.root / "snapshots" / day.isoformat()
         pointer = json.loads((directory / "current.json").read_text())
