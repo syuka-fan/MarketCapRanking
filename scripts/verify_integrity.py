@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 from datetime import date
 from decimal import Decimal
@@ -12,10 +13,11 @@ from restore_held_prices import original_capture
 
 from marketcap.capture import read_capture, verify_archive
 from marketcap.continuity import compare_ranking, complete_evidence
-from marketcap.correction import identifier, propose
+from marketcap.correction import identifier, propose, verify_history
 from marketcap.historical import historical_rows, indexed
 from marketcap.models import DataError, Settings
 from marketcap.price_integrity import verify_document
+from marketcap.ranking_evidence import verify_replay
 from marketcap.session_recovery import replay_session
 from marketcap.share_integrity import validate_snapshot
 from marketcap.storage import Store, json_bytes
@@ -115,6 +117,8 @@ def check_revision(store, day, old, settings):
                 all(confirmed[t]["close"] == row["close"] for t, row in prices.items()),
                 "Restored ranks disagree with confirmed closes",
             )
+        else:
+            verify_replay(store, day, None, settings)
         return
     old_rows = indexed(old["rankings"])
     old_prices = indexed(old["prices"])
@@ -137,6 +141,12 @@ def check_revision(store, day, old, settings):
             == Decimal(rows[t]["shares_outstanding"]),
             f"{day}: changed identity or shares {t}",
         )
+        require(
+            {**old_rows[t], "rank": rows[t]["rank"]} == rows[t]
+            and old_securities[t] == securities[t]
+            and old_prices[t] == prices[t],
+            f"{day}: changed confirmed fields for {t}",
+        )
         if recovery:
             require(
                 {**old_rows[t], "rank": rows[t]["rank"]} == rows[t] and old_prices[t] == prices[t],
@@ -144,6 +154,7 @@ def check_revision(store, day, old, settings):
             )
     if not recovery:
         require(not old.get("coverage", {}).get("recovery"), "Historical recovery evidence dropped")
+        verify_replay(store, day, old, settings)
         return
     added = set(rows) - old_rows.keys()
     require(added == recovery["proofs"].keys(), f"{day}: unproven additions")
@@ -207,12 +218,98 @@ def verify_changes(root, allow_restore=False, approval=None):
                 ),
                 f"{label}: cannot hide a valid confirmed ranking",
             )
+    require(not any((root / "corrections").glob("*/pending.json")), "Incomplete approval")
+    if approval:
+        pointers = [
+            n
+            for n in files
+            if n.startswith(f"{root.name}/snapshots/") and n.endswith("/current.json")
+        ]
+        require(len(pointers) == 1, "One approved revision required")
+        directory = Path(pointers[0]).parent
+        label = directory.name
+        active = json.loads((root.parent / pointers[0]).read_bytes())["revision"]
+        folder = f"{root.name}/corrections/{label}"
+        proof = f"{folder}/{approval}.json"
+        decisions = [n for n in files if n.startswith(folder + "/ledger/")]
+        require(len(decisions) == 1 and proof in files, "Missing new approval record")
+        allowed = {
+            proof,
+            decisions[0],
+            pointers[0],
+            f"{root.name}/.lock",
+            f"{root.name}/.closes.lock",
+        }
+        allowed.update(
+            str(directory / "revisions" / active / n)
+            for n in (
+                "rankings.csv",
+                "prices.csv",
+                "raw.json.gz",
+                "securities.json",
+                "snapshot.json",
+                "complete.json",
+            )
+        )
+        require(files <= allowed, "Unexpected files outside approval scope")
     archives = set()
     reviewed = False
     for name in sorted(files):
         rel = Path(name).relative_to(root.name)
         path = root / rel
         exists = name in tracked
+        require(not path.is_symlink(), f"Unexpected link {name}")
+        if rel.parts[0] == "bundles":
+            if len(rel.parts) == 2:
+                require(path.is_file() and not approval, "Removed or unrelated closing bundle")
+                if seals := os.getenv("MARKETCAP_SEALS"):
+                    session = path.stem in {str(day) for day in store.dates()} and store.load(
+                        date.fromisoformat(path.stem)
+                    )["coverage"].get("session_recovery")
+                    if not session:
+                        seal = Path(seals) / path.name
+                        require(
+                            seal.is_file()
+                            and json.loads(seal.read_bytes())
+                            == hashlib.sha256(path.read_bytes()).hexdigest(),
+                            "Missing or changed collector evidence",
+                        )
+                if exists:
+                    digest = hashlib.sha256(
+                        subprocess.check_output(["git", "show", "HEAD:" + name], cwd=root.parent)
+                    ).hexdigest()
+                    copy = path.parent / "revisions" / path.stem / f"{digest}.json"
+                    require(
+                        copy.is_file() and hashlib.sha256(copy.read_bytes()).hexdigest() == digest,
+                        "Prior bundle not preserved",
+                    )
+                    if f"{root.name}/snapshots/{path.stem}/current.json" in tracked:
+                        require(
+                            f"{root.name}/snapshots/{path.stem}/current.json" in files
+                            or old_holds.get(path.stem),
+                            "Bundle changed without a new ranking",
+                        )
+            else:
+                require(
+                    not exists
+                    and len(rel.parts) == 4
+                    and rel.parts[1] == "revisions"
+                    and f"{root.name}/bundles/{rel.parts[2]}.json" in files
+                    and path.stem == hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "Invalid archived bundle",
+                )
+        if rel.parts[0] == "corrections" and len(rel.parts) == 4 and rel.parts[2] == "ledger":
+            require(
+                approval and not exists and json.loads(path.read_bytes())["approval"] == approval,
+                "Unapproved ledger entry",
+            )
+            continue
+        if rel.parts[0] == "approval-denials":
+            require(
+                not exists and len(rel.parts) == 3 and path.suffix == ".json", "Immutable denial"
+            )
+            verify_history(root, store.load(date.fromisoformat(path.parent.name)))
+            continue
         if rel.parts[0] == "corrections":
             require(
                 not exists
@@ -277,6 +374,11 @@ def verify_changes(root, allow_restore=False, approval=None):
                 old = json.loads(prior.read_text())
             revision = json.loads(path.read_text())["revision"]
             new = store.load(day)
+            marker = path.parent / "revisions" / revision / "complete.json"
+            require(
+                marker.is_file() and json.loads(marker.read_bytes()) == {"revision": revision},
+                "Incomplete ranking",
+            )
             digest = hashlib.sha256(
                 json_bytes({k: v for k, v in new.items() if k != "collected_at"})
             ).hexdigest()
@@ -297,6 +399,8 @@ def verify_changes(root, allow_restore=False, approval=None):
                     identifier(packet) == approval and propose(root, old, packet) == new,
                     "Unverified correction",
                 )
+                event = verify_history(root, new)
+                require(event and event["approval"] == approval, "Missing approval")
                 reviewed = True
             else:
                 require(

@@ -21,7 +21,7 @@ from marketcap.price_integrity import IncompleteRefresh, RankingConflict
 from marketcap.providers import Provider
 from marketcap.ranking import rank_instruments
 from marketcap.share_integrity import validate_snapshot
-from marketcap.storage import Store, atomic_json
+from marketcap.storage import Store, atomic_json, save_bundle
 
 METHOD = "ticker_price_x_ticker_shares_outstanding_v2"
 
@@ -358,7 +358,7 @@ def run(
                                 f"unsafe continuity with {following}"
                             )
                             continue
-                    atomic_json(root / "bundles" / f"{day}.json", provider.bundle)
+                    save_bundle(root / "bundles" / f"{day}.json", provider.bundle)
                 if not frozen_clock:
                     snapshot["collected_at"] = datetime.now(UTC).isoformat()
                 if store.save(snapshot, raw):

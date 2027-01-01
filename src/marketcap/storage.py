@@ -54,6 +54,33 @@ def atomic_json(path: Path, value: object) -> None:
             os.unlink(temporary)
 
 
+def save_bundle(path, bundle):
+    """Retain exact previous bytes when a validated retry replaces its capture."""
+    if path.exists():
+        original = path.read_bytes()
+        if json.loads(original) == bundle:
+            return
+        key = hashlib.sha256(original).hexdigest()
+        archived = path.parent / "revisions" / path.stem / f"{key}.json"
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        if archived.exists():
+            if archived.read_bytes() != original:
+                raise DataError("Conflicting bundle archive")
+        else:
+            fd, tmp = tempfile.mkstemp(dir=archived.parent, prefix=".tmp-")
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(original)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp, archived)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+    atomic_json(path, bundle)
+    if location := os.getenv("MARKETCAP_SEALS"):
+        atomic_json(Path(location) / path.name, hashlib.sha256(json_bytes(bundle)).hexdigest())
+
+
 class Store:
     def __init__(self, root: Path):
         self.root = root

@@ -38,8 +38,8 @@ from marketcap.instrument_validation import corroborated_american_listing, corro
 from marketcap.models import DataError, Settings, positive
 from marketcap.price_integrity import IncompleteRefresh, RankingConflict, reconcile_ranking
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
-from marketcap.share_integrity import action_evidence, share_change
-from marketcap.storage import Store, atomic_json
+from marketcap.share_integrity import action_evidence, provider_factor, share_change
+from marketcap.storage import Store, atomic_json, save_bundle
 
 METHOD = "ticker_price_x_ticker_shares_outstanding_v2"
 
@@ -388,6 +388,17 @@ def reuse_share_evidence(bundle, listings, selected, rejected, previous):
 def select_universe(bundle: dict, settings: Settings) -> tuple[dict, dict, dict]:
     quotes, listings, coverage, _ = _select_universe(bundle, settings)
     return quotes, listings, coverage
+
+
+def direct_units(observed, exchange, kind, captured):
+    if (
+        EXCHANGES.get(observed.get("exchange")) == exchange
+        and observed.get("currency") == "USD"
+        and observed.get("quoteType") == ("ETF" if kind == "ETF" else "EQUITY")
+        and same_capture_session(observed.get("shares_captured_at", captured.isoformat()), captured)
+    ):
+        return observed.get("sharesOutstanding")
+    return None
 
 
 def missing_shares(quote, listing):
@@ -1075,7 +1086,19 @@ class YahooProvider:
         target = date.fromisoformat(day)
         # Also inspect supplements and first listings, which have no prior ratio.
         changes = {}
+        observations = {q["symbol"]: q for q in bundle["quotes"]}
+        comparisons = {}
         for ticker, row in list(validated.items()):
+            listing = listings[ticker]
+            other = direct_units(
+                observations.get(ticker, {}),
+                listing["exchange"],
+                listing["security_type"],
+                captured,
+            )
+            factor = provider_factor(row["shares_source"], row["sharesOutstanding"], other)
+            if factor and factor >= 2:
+                comparisons[ticker] = str(factor)
             if (
                 listings[ticker]["security_type"] == "ETF"
                 and positive(row["sharesOutstanding"], "ETF units") <= 1
@@ -1090,7 +1113,6 @@ class YahooProvider:
         if earlier:
             existing = {row["ticker"] for row in previous["rankings"]} if previous else set()
             last_session = previous_session(target)
-            observations = {q["symbol"]: q for q in bundle["quotes"]}
             for start, old, old_price, security in previous_listings(
                 store, earlier, set(validated) - existing
             ):
@@ -1114,17 +1136,9 @@ class YahooProvider:
                     continue
                 current = validated[t]
                 observed = observations.get(t, {})
-                direct = None
-                if (
-                    EXCHANGES.get(observed.get("exchange")) == listings[t]["exchange"]
-                    and observed.get("currency") == "USD"
-                    and observed.get("quoteType")
-                    == ("ETF" if old["security_type"] == "ETF" else "EQUITY")
-                    and same_capture_session(
-                        observed.get("shares_captured_at", bundle["captured_at"]), captured
-                    )
-                ):
-                    direct = observed.get("sharesOutstanding")
+                direct = direct_units(
+                    observed, listings[t]["exchange"], old["security_type"], captured
+                )
                 change = share_change(
                     old,
                     current["sharesOutstanding"],
@@ -1152,6 +1166,8 @@ class YahooProvider:
                         excluded.append(
                             {"ticker": t, "reason": f"{t}: unverified shares outstanding change"}
                         )
+        if comparisons:
+            self.coverage["provider_factors"] = comparisons
         if changes:
             self.coverage["share_changes"] = changes
         self.coverage["excluded_quotes"] = excluded
@@ -1242,6 +1258,7 @@ class YahooProvider:
                 if (
                     positive(old["shares_outstanding"], "prior shares")
                     != positive(new["sharesOutstanding"], "new shares")
+                    or old["shares_source"] != new["shares_source"]
                     or old["security_type"] != listings[ticker]["security_type"]
                     or old_securities[ticker]["exchange"] != listings[ticker]["exchange"]
                 ):
@@ -1251,6 +1268,14 @@ class YahooProvider:
                         "prior_source": old["shares_source"],
                         "source": new["shares_source"],
                         "shares_captured_at": new["shares_captured_at"],
+                    }
+            # A repeat observation may supplement the ranking, but must not
+            # relabel existing units with a different capture timestamp.
+            if not lost and not changes:
+                for ticker, old in old_rows.items():
+                    validated[ticker] = {
+                        **validated[ticker],
+                        "shares_captured_at": old.get("shares_captured_at"),
                     }
             if lost or changes:
                 atomic_json(
@@ -1269,13 +1294,21 @@ class YahooProvider:
                     f"{day}: retained confirmed ranking, missing {len(lost)} tickers, "
                     f"{len(changes)} changed share counts or listings"
                 )
+            if (
+                live
+                and not follow_up
+                and old_rows.keys() == validated.keys()
+                and day not in store.load_holds()
+            ):
+                atomic_json(self.root / "coverage" / f"{day}.json", previous["coverage"])
+                raise IncompleteRefresh(f"{day}: unchanged ranked observations")
         selected = validated
         if not selected:
             raise DataError("No eligible common stocks in Yahoo's listing coverage")
         # A durable capture is also the only supported source for historical recovery.
         # The pipeline checks the next published day before committing a follow-up.
         if not follow_up or self.force_live_day == day:
-            atomic_json(path, bundle)
+            save_bundle(path, bundle)
         self.bundle = bundle
         self._quotes = selected
         self._listings = listings

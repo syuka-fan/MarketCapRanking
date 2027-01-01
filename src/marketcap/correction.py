@@ -4,13 +4,14 @@ import base64
 import hashlib
 import json
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from urllib.parse import urlparse
 
 from marketcap.historical_audit import fingerprint
 from marketcap.models import DataError, Settings, positive
 from marketcap.providers.yahoo import (
+    issuer_name,
     select_universe,
     ticker_capitalization,
     validate_closed_quote,
@@ -116,6 +117,13 @@ def propose(root, old, packet):
     require(t in selected and t in listings, "Missing listed observation")
     listing, quote = listings[t], selected[t]
     validate_listing(quote, listing)
+    original = root / "bundles" / f"{label}.json"
+    require(original.is_file(), "Missing original universe")
+    prior = [q for q in json.loads(original.read_bytes())["quotes"] if q["symbol"] == t]
+    require(
+        len(prior) == 1 and issuer_name(prior[0]).casefold() == issuer_name(quote).casefold(),
+        "Correction quote issuer differs from original",
+    )
     validate_closed_quote(
         quote, date.fromisoformat(label), datetime.fromisoformat(bundle["captured_at"])
     )
@@ -155,6 +163,99 @@ def propose(root, old, packet):
     return new
 
 
+def deny(root, packet, state, actor, reason):
+    key = identifier(packet)
+    day = date.fromisoformat(packet["record"]["day"])
+    require(
+        state in ("rejected", "revoked") and actor.strip() and reason.strip(), "Incomplete denial"
+    )
+    with recovery_lock(root):
+        verify_history(root, Store(root).load(day))
+        dest = root / "approval-denials" / str(day) / f"{key}.json"
+        require(
+            not dest.exists() and not (root / "corrections" / str(day) / dest.name).exists(),
+            "Decision already recorded",
+        )
+        receipt = dict(
+            day=str(day),
+            approval=key,
+            state=state,
+            reviewer=actor,
+            reason=reason,
+            recorded_at=datetime.now(UTC).isoformat(),
+        )
+        atomic_json(dest, receipt)
+        return receipt
+
+
+def verify_history(root, snapshot):
+    """Replay every decision including rollbacks, in sequence, against its parent."""
+    day = snapshot["trade_date"]
+    folder = root / "corrections" / day
+    require(not (folder / "pending.json").exists(), "Interrupted correction")
+    used = set()
+    for receipt in (root / "approval-denials" / day).glob("*.json"):
+        entry = json.loads(receipt.read_bytes())
+        key = entry["approval"]
+        require(
+            entry["day"] == day
+            and key == receipt.stem
+            and len(key) == 64
+            and all(c in "0123456789abcdef" for c in key)
+            and entry["state"] in ("rejected", "revoked")
+            and entry["reviewer"].strip()
+            and entry["reason"].strip()
+            and datetime.fromisoformat(entry["recorded_at"]).tzinfo is not None
+            and not (folder / receipt.name).exists(),
+            "Invalid or conflicting denial",
+        )
+    head = None
+    previous = None
+    last = None
+    for i, path in enumerate(sorted((folder / "ledger").glob("*.json")), 1):
+        event = json.loads(path.read_bytes())
+        key = event["approval"]
+        require(
+            path.stem == f"{i:08d}"
+            and event["previous"] == previous
+            and key not in used
+            and len(key) == 64
+            and all(c in "0123456789abcdef" for c in key),
+            "Invalid approval chain",
+        )
+        require(
+            datetime.fromisoformat(event["applied_at"]).tzinfo is not None, "Missing decision time"
+        )
+        proof = folder / f"{key}.json"
+        require(proof.is_file(), "Missing correction proof")
+        packet = json.loads(proof.read_bytes())
+        require(identifier(packet) == key, "Wrong approval packet")
+        old = revision(root, day, event["base"])
+        new = propose(root, old, packet)
+        state = "rolled_back" if "rollback" in packet["record"] else "applied"
+        require(
+            event["state"] == state
+            and event["reviewer"] == packet["record"].get("reviewer")
+            and (head == event["base"] if head else not old.get("correction"))
+            and fingerprint(new) == event["result"]
+            and revision(root, day, event["result"]) == new,
+            "Invalid approval transition",
+        )
+        head = event["result"]
+        previous = identifier(event)
+        used.add(key)
+        last = event
+    require({f.stem for f in folder.glob("*.json")} == used, "Orphaned correction evidence")
+    if head:
+        require(head == fingerprint(snapshot), "Approval history differs from active revision")
+    else:
+        require(
+            not snapshot.get("correction") and not snapshot.get("corrected_tickers"),
+            "Missing approval history",
+        )
+    return last
+
+
 def execute(root, packet, approval=None):
     key = identifier(packet)
     day = date.fromisoformat(packet["record"]["day"])
@@ -162,11 +263,44 @@ def execute(root, packet, approval=None):
     with recovery_lock(root):
         require(day in store.dates() and str(day) not in store.load_holds(), "Unavailable day")
         pointer = root / "snapshots" / str(day) / "current.json"
-        old = revision(root, str(day), json.loads(pointer.read_bytes())["revision"])
-        new = propose(root, old, packet)
-        path = root / "corrections" / str(day) / (key + ".json")
+        active = json.loads(pointer.read_bytes())["revision"]
+        folder = root / "corrections" / str(day)
+        pending = folder / "pending.json"
+        path = folder / f"{key}.json"
+        require(
+            not (root / "approval-denials" / str(day) / path.name).exists(),
+            "Rejected or revoked approval",
+        )
         if approval is not None:
             require(key == approval, "Unapproved correction")
+        if pending.exists():
+            journal = json.loads(pending.read_bytes())
+            event = journal["event"]
+            require(
+                approval == event["approval"] and active in (event["base"], event["result"]),
+                "Conflicting interrupted approval",
+            )
+            old = revision(root, str(day), event["base"])
+            new = propose(root, old, packet)
+            require(fingerprint(new) == event["result"], "Changed pending target")
+        else:
+            old = revision(root, str(day), active)
+            last = verify_history(root, old)
+            require(not path.exists(), "Approval already consumed")
+            new = propose(root, old, packet)
+            event = dict(
+                approval=key,
+                base=active,
+                result=fingerprint(new),
+                reviewer=packet["record"].get("reviewer"),
+                state="rolled_back" if "rollback" in packet["record"] else "applied",
+                applied_at=datetime.now(UTC).isoformat(),
+                previous=identifier(last) if last else None,
+            )
+            journal = dict(event=event, sequence=1 + len(list((folder / "ledger").glob("*.json"))))
+            if approval is not None:
+                atomic_json(pending, journal)
+        if approval is not None:
             if path.exists():
                 require(json.loads(path.read_bytes()) == packet, "Conflicting proof")
             else:
@@ -174,7 +308,15 @@ def execute(root, packet, approval=None):
             dest = pointer.parent / "revisions" / fingerprint(new) / "complete.json"
             if dest.exists():
                 require(revision(root, str(day), fingerprint(new)) == new, "Conflicting target")
-            store.save(new, {"correction_proof": key})
+            ledger = folder / "ledger" / f"{journal['sequence']:08d}.json"
+            if ledger.exists():
+                require(json.loads(ledger.read_bytes()) == event, "Approval sequence conflict")
+            else:
+                atomic_json(ledger, event)
+            if active != fingerprint(new):
+                store.save(new, {"correction_proof": key})
+            pending.unlink()
+            verify_history(root, new)
         return dict(
             approval=key,
             revision=fingerprint(new),

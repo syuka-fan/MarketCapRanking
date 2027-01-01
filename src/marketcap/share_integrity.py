@@ -48,11 +48,27 @@ def action_evidence(actions, start, end, old_units, new_units, old_price, new_pr
     return "split_consistent" if fits(shares) and fits(inverse_price) else "split_conflict"
 
 
+def provider_factor(source, units, observed):
+    if source != "TradingView" or observed is None:
+        return None
+    try:
+        yahoo = positive(observed, "Yahoo shares")
+    except DataError:
+        return None
+    actual = positive(units, "selected shares")
+    return max(yahoo, actual) / min(yahoo, actual)
+
+
 def share_change(prior, units, source, observed=None, *, adjacent=True, corporate_action=None):
     old = positive(prior["shares_outstanding"], "prior shares")
     new = positive(units, "reported shares")
     kind = prior["security_type"]
-    if not corporate_action and abs(new - old) < old * NOTICE[kind]:
+    factor = provider_factor(source, new, observed)
+    if (
+        not corporate_action
+        and abs(new - old) < old * NOTICE[kind]
+        and (factor is None or factor < 2)
+    ):
         return None
     extreme = max(old, new) >= 10 * min(old, new)
     high_risk = max(old, new) >= 100 * min(old, new)
@@ -60,12 +76,11 @@ def share_change(prior, units, source, observed=None, *, adjacent=True, corporat
     split = corporate_action == "split_consistent"
     # A second value must come from the same listing's original Yahoo quote,
     # before TradingView overrides shares. Never infer units from a price ratio.
-    corroborated = False
-    if source == "TradingView" and observed is not None:
-        try:
-            corroborated = positive(observed, "Yahoo shares") == new
-        except DataError:
-            pass
+    corroborated = factor == 1
+    # During a gap, a contradictory contemporaneous observation still matters.
+    needs_review = extreme and (
+        adjacent or factor is not None or (kind != "ETF" and max(old, new) >= 50 * min(old, new))
+    )
     return {
         "type": kind,
         "previous": str(old),
@@ -73,6 +88,7 @@ def share_change(prior, units, source, observed=None, *, adjacent=True, corporat
         "previous_source": prior["shares_source"],
         "source": source,
         "corroborated": corroborated,
+        "provider_factor": str(factor) if factor else None,
         "adjacent": adjacent,
         "extreme": extreme,
         "high_risk": high_risk,
@@ -83,7 +99,7 @@ def share_change(prior, units, source, observed=None, *, adjacent=True, corporat
             unit_error
             or (high_risk and not split)
             or corporate_action in ("split_conflict", "review")
-            or (not corroborated and not split and (adjacent and extreme or corporate_action))
+            or (not corroborated and not split and (needs_review or corporate_action))
         ),
     }
 
@@ -132,7 +148,10 @@ def validate_snapshot(snapshot, previous=None):
         if stamp not in checked and (stamp or not unchanged):
             if not stamp:
                 raise DataError(f"{day}: missing share timestamp")
-            captured = datetime.fromisoformat(stamp)
+            try:
+                captured = datetime.fromisoformat(stamp)
+            except (TypeError, ValueError) as exc:
+                raise DataError(f"{day}: invalid share timestamp {t}") from exc
             if (
                 captured.tzinfo is None
                 or latest_completed(captured) != day

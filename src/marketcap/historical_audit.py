@@ -2,14 +2,18 @@
 
 import hashlib
 import json
+from bisect import bisect_left
 from collections import Counter
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 from marketcap.calendar import sessions
 from marketcap.continuity import omission_reasons
 from marketcap.models import DataError
-from marketcap.share_integrity import action_evidence, validate_snapshot
+from marketcap.price_integrity import same_close
+from marketcap.providers.yahoo import direct_units
+from marketcap.share_integrity import action_evidence, provider_factor, validate_snapshot
 from marketcap.storage import Store, json_bytes
 
 
@@ -32,11 +36,35 @@ def comparable_count(value):
         return None
 
 
-def scan(root: Path):
+def price_differences(prices, document, baseline):
+    changes = {}
+    for item in document["prices"]:
+        ticker = item["ticker"]
+        if (
+            ticker in prices
+            and item["close"] != prices[ticker]
+            and not same_close(prices[ticker], item["close"])
+        ):
+            changes[ticker] = [prices[ticker], item["close"]]
+    if changes and hashlib.sha256(json_bytes(changes)).hexdigest() != baseline.get(
+        "price_difference_sha256"
+    ):
+        raise DataError(
+            f"{document['trade_date']}: unreviewed ranking and history price difference"
+        )
+    return changes
+
+
+def scan(root: Path, baseline=None):
+    from marketcap.correction import verify_history
+
     store = Store(root)
     dates = store.dates()
     if not dates:
         raise DataError("No confirmed rankings to audit")
+    if baseline is None:
+        config = Path("config/confirmed_baseline.json")
+        baseline = json.loads(config.read_bytes()) if config.exists() else {}
     calendar = list(sessions(dates[0], dates[-1]))
     unresolved = {}
     carry = []
@@ -45,6 +73,8 @@ def scan(root: Path):
     summary = []
     omissions = {}
     small = []
+    comparisons = []
+    price_reviews = {}
     for i, d in enumerate(dates):
         snap = store.load(d)
         label = str(d)
@@ -52,16 +82,41 @@ def scan(root: Path):
         rev = json.loads(pointer.read_bytes())["revision"]
         if snap["trade_date"] != label or fingerprint(snap) != rev:
             raise DataError(f"{d}: inconsistent snapshot")
+        marker = pointer.parent / "revisions" / rev / "complete.json"
+        if not marker.is_file() or json.loads(marker.read_bytes()) != {"revision": rev}:
+            raise DataError(f"{d}: incomplete revision")
+        verify_history(root, snap)
         validate_snapshot(snap, snap)
         path = root / "bundles" / f"{d}.json"
         raw = path.read_bytes()
+        anchor = baseline.get(label, {})
+        if anchor:
+            original = pointer.parent / "revisions" / anchor["revision"] / "snapshot.json"
+            if (
+                not original.is_file()
+                or hashlib.sha256(original.read_bytes()).hexdigest() != anchor["snapshot_sha256"]
+            ):
+                raise DataError(f"{d}: missing baseline revision")
+            digest = anchor["bundle_sha256"]
+            if hashlib.sha256(raw).hexdigest() != digest:
+                archive = path.parent / "revisions" / label / f"{digest}.json"
+                if (
+                    not archive.is_file()
+                    or hashlib.sha256(archive.read_bytes()).hexdigest() != digest
+                ):
+                    raise DataError(f"{d}: missing baseline bundle")
         bundle = json.loads(raw)
+        captured = datetime.fromisoformat(bundle["captured_at"])
         quotes = {q["symbol"]: q for q in bundle["quotes"]}
         if bundle.get("trade_date") != label or len(quotes) != len(bundle["quotes"]):
             raise DataError(f"{d}: invalid or duplicate quotes in bundle")
         price_file = root / "closing-prices" / f"{label}.json"
         prices = {p["ticker"]: p["close"] for p in snap["prices"]}
         venues = {p["ticker"]: p["exchange"] for p in snap["securities"]}
+        if price_file.exists():
+            differences = price_differences(prices, json.loads(price_file.read_bytes()), anchor)
+            if differences:
+                price_reviews[label] = differences
         coverage = snap["coverage"]
         missing = omission_reasons(coverage)
         omissions[label] = missing
@@ -83,8 +138,25 @@ def scan(root: Path):
                 total_usd=str(sum(Decimal(r["market_cap_usd"]) for r in snap["rankings"])),
             )
         )
+        caps = [-Decimal(r["market_cap_usd"]) for r in snap["rankings"]]
         for r in snap["rankings"]:
             t = r["ticker"]
+            q = quotes.get(t, {})
+            observed = comparable_count(direct_units(q, venues[t], r["security_type"], captured))
+            factor = provider_factor(r["shares_source"], r["shares_outstanding"], observed)
+            if factor and factor >= 2:
+                comparisons.append(
+                    dict(
+                        day=label,
+                        ticker=t,
+                        kind=r["security_type"],
+                        rank=r["rank"],
+                        units=r["shares_outstanding"],
+                        yahoo=str(observed),
+                        factor=str(factor),
+                        level=next(v for v in (1000, 100, 10, 2) if factor >= v),
+                    )
+                )
             if r["security_type"] == "ETF" and Decimal(r["shares_outstanding"]) <= 1:
                 small.append(
                     dict(
@@ -109,7 +181,6 @@ def scan(root: Path):
             if same:
                 last[t] = (*last[t][:-1], prior)
             ratio = multiple(units, prior)
-            q = quotes.get(t, {})
             cap_ratio = multiple(r["market_cap_usd"], old["market_cap_usd"])
             if t in unresolved:
                 if not same or ratio != 1 or snap.get("correction", {}).get("ticker") == t:
@@ -125,7 +196,6 @@ def scan(root: Path):
                 continue
             if action == "split_conflict":
                 unresolved[t] = label
-            observed = comparable_count(q.get("sharesOutstanding"))
             conflict = (
                 observed is not None
                 and str(observed) != str(units)
@@ -149,10 +219,10 @@ def scan(root: Path):
                 alternative = (observed * Decimal(prices[t])).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
-                pos = 1 + sum(
-                    Decimal(other["market_cap_usd"]) > alternative
-                    for other in snap["rankings"]
-                    if other["ticker"] != t
+                pos = (
+                    1
+                    + bisect_left(caps, -alternative)
+                    - int(Decimal(r["market_cap_usd"]) > alternative)
                 )
                 impact = dict(
                     diagnostic_rank=pos,
@@ -214,6 +284,8 @@ def scan(root: Path):
         if e["adjacent_snapshot"] and e["same_instrument"] and Decimal(e["factor"]) >= 10
     ]
     return dict(
+        price_reviews=price_reviews,
+        provider_comparisons=comparisons,
         pending_splits=carry,
         small_etfs=small,
         snapshots=summary,
