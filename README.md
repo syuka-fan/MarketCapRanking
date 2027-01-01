@@ -71,11 +71,14 @@ Yahoo 요청에서 타임아웃이나 일시적인 연결 끊김이 발생하면
 
 ```bash
 python scripts/audit_history.py .marketcap-data/ticker-v2
+python scripts/audit_session_gaps.py origin/data
 python scripts/compare_revisions.py e978780 b024bd7 2026-12-22
 python scripts/audit_price_revisions.py
 python scripts/recover_historical_rankings.py .marketcap-data/ticker-v2 evidence 2026-12-15
 python scripts/verify_integrity.py .marketcap-data/ticker-v2
 ```
+
+`audit_session_gaps.py`는 체크아웃을 바꾸지 않고 로컬에 있는 data 브랜치의 이력을 읽습니다. 누락 거래일별로 저장 종가 수, 당시 명부 기준 미수집 건수와 과거 `close-requests` 종목 원본의 뉴욕 수집 시각을 표시합니다. 미수집 건수의 `null`은 집계가 없다는 뜻입니다. `review_required`만 마감 시간대에 해당하며 해당 커밋의 발행 수와 가격 근거는 별도로 검증해야 합니다. `intraday`와 `wrong_session`은 마감 순위 복구에 사용할 수 없습니다. GitHub Actions 아티팩트는 별도로 확인합니다.
 
 복구 명령은 기본적으로 후보만 계산합니다. `evidence`에는 해당 거래일을 포함하는 Yahoo 일봉 원본 묶음(`tickers`, `payload`, `fetched_at`)을 넣습니다. 인접 확정 순위에서 종목 식별자가 일치하고 당시 발행수와 일봉 근거가 유효한 행만 검토합니다. 현금배당 공지가 있으면 배당 조정 전 일봉과 당시 가격이 정확히 같아야 합니다. 다른 기업 행동은 제외합니다. 기존 종가·발행수를 유지하고 앞뒤 연속성 기준을 통과한 경우에만 `--apply`로 새 리비전을 생성할 수 있습니다. 적용 후 무결성 검사를 통과한 작업본만 배포합니다.
 
