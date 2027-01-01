@@ -102,7 +102,7 @@ jobs:
         if: always() && steps.prepare.outcome == 'success'
         id: capture
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: closing-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/closing-${{ github.run_id }}-${{ github.run_attempt }}/*.json
@@ -284,7 +284,7 @@ jobs:
               output.write(f"ranking_date={data['dates'][-1]}\n")
               output.write(f"publication_id={data['publication_id']}\n")
           PY
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: web/dist
 
@@ -305,10 +305,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - name: Deploy validated snapshots and update status
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
       - name: Verify live Pages data matches this run
         id: live
         env:
