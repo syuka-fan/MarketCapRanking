@@ -28,7 +28,7 @@ from yfinance.data import YfData
 from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
 from marketcap.continuity import RankingHeld, check_candidate
 from marketcap.daily_history import EXCHANGES, archived_batch_issues, normalize_batch
-from marketcap.instrument_validation import corroborated_etf
+from marketcap.instrument_validation import corroborated_american_listing, corroborated_etf
 from marketcap.models import DataError, Settings, positive
 from marketcap.price_integrity import RankingConflict, reconcile_ranking
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
@@ -423,8 +423,11 @@ def apply_quote_batches(bundle, selected, eligible, listings, shares, rejected, 
 
 def _select_universe(bundle: dict, settings: Settings):
     reference = {}
-    for directory in bundle.get("kis_directories", {}).values():
-        reference.update(kis_rows(directory))
+    for market, directory in bundle.get("kis_directories", {}).items():
+        for ticker, row in kis_rows(directory).items():
+            if ticker in reference or row["market"] != market:
+                row["market"] = None
+            reference[ticker] = row
     listings = {
         **listing_rows(bundle["nasdaqlisted"], True, reference),
         **listing_rows(bundle["otherlisted"], False, reference),
@@ -444,8 +447,18 @@ def _select_universe(bundle: dict, settings: Settings):
         raise DataError("Universe capture time must include a timezone")
     shares, rejected = listing_shares(bundle, listings, captured)
     resolved = []
+    venues = []
     valid_times = {}
     for ticker, quote in selected.items():
+        if (
+            ticker not in rejected
+            and corroborated_american_listing(quote, listings[ticker], reference.get(ticker, {}))
+            and same_capture_session(
+                quote.get("shares_captured_at", bundle["captured_at"]), captured
+            )
+        ):
+            quote = {**quote, "exchange": "ASE", "original_exchange": quote["exchange"]}
+            venues.append(ticker)
         if ticker in shares:
             selected[ticker] = {**quote, **shares[ticker]}
             if corroborated_etf(quote, listings[ticker], reference.get(ticker, {}), shares[ticker]):
@@ -486,6 +499,8 @@ def _select_universe(bundle: dict, settings: Settings):
     }
     if resolved:
         coverage["corroborated_etfs"] = sorted(resolved)
+    if venues:
+        coverage["corroborated_exchanges"] = sorted(venues)
     coverage["rejected_share_evidence"] = rejected
     if bundle.get("quote_batches"):
         coverage.update(additional_quotes=added, additional_shares=filled)

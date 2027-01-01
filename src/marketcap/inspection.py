@@ -12,6 +12,7 @@ from marketcap.providers.yahoo import (
     issuer_name,
     select_universe,
     ticker_capitalization,
+    validate_listing,
 )
 from marketcap.ranking import rank_instruments
 from marketcap.storage import atomic_json
@@ -24,6 +25,7 @@ def inspect_universe(provider: YahooProvider, bundle: dict | None = None) -> dic
     excluded = []
     for ticker, quote in selected.items():
         try:
+            validate_listing(quote, listings[ticker])
             if quote.get("currency") != "USD" or quote.get("quoteType") not in {"EQUITY", "ETF"}:
                 raise DataError("Not a USD equity")
             ticker_capitalization(quote)

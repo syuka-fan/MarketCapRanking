@@ -31,6 +31,10 @@ def kis_rows(text: str) -> dict:
         ticker = row[4].replace(".", "-").replace("/", "-")
         adr = row[17] == "Y" or re.search(r"\b(ADR|ADS)\b", row[6] + " " + row[7], re.I)
         result[ticker] = {
+            # Only an unambiguous, market-qualified symbol can resolve a venue conflict.
+            "market": row[2].lower()
+            if ticker not in result and row[5] == row[2] + ticker
+            else None,
             "name": row[6],
             "english_name": row[7],
             "security_type": "ETF" if row[8] == "3" else "ADR" if adr else "CS",

@@ -596,7 +596,7 @@ def collect_market_closes(
             daily = {str(day): {} for day in days}
             candidates_intraday = {}
             normalized = bundle
-            if coverage.get("corroborated_etfs"):
+            if coverage.get("corroborated_etfs") or coverage.get("corroborated_exchanges"):
                 normalized = {
                     **bundle,
                     "quotes": [selected.get(q["symbol"], q) for q in bundle["quotes"]],
