@@ -228,3 +228,28 @@ def test_archive_refuses_wrong_session(captured):
     with pytest.raises(DataError, match="Wrong share"):
         preserve_capture(root, dest)
     assert not list(root.rglob("manifest.json"))
+
+
+def test_replay_excludes_screener_only_ticker_before_coverage_check(captured, settings):
+    from dataclasses import replace
+
+    from test_yahoo import quote
+
+    from marketcap.capture import read_capture
+    from marketcap.session_recovery import replay_session
+
+    root, dest = captured
+    data, _ = read_capture(dest, str(DAY))
+    data["nasdaqlisted"] = data["nasdaqlisted"].replace(
+        "File Creation Time:", "EXTRA|Extra Inc. Common Stock|Q|N|N|100|N|N\nFile Creation Time:"
+    )
+    data["quotes"].append(quote("EXTRA"))
+    store = Store(root)
+    neighbors = [store.load(day) for day in store.dates()]
+    with pytest.raises(DataError, match="incomplete market coverage"):
+        replay_session(DAY, data, *neighbors, settings, {})
+    snapshot, _ = replay_session(
+        DAY, data, *neighbors, replace(settings, minimum_closing_quote_coverage=0.75), {}
+    )
+    assert len(snapshot["rankings"]) == 3
+    assert {r["ticker"] for r in snapshot["coverage"]["excluded_quotes"]} == {"EXTRA"}

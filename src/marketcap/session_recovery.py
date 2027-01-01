@@ -106,7 +106,7 @@ def replay_session(day, bundle, before, after, settings, prior):
         baseline = Store(stage)
         baseline.save(before, {})
         atomic_json(stage / "bundles" / f"{day}.json", bundle)
-        provider = YahooProvider(settings, stage)
+        provider = YahooProvider(settings, stage, require_dated_prices=True)
         snapshot, raw = collect_day(provider, settings, baseline, day, datetime.now(UTC))
         ranked = indexed(snapshot["prices"])
         if not ranked or not ranked.keys() <= prices.keys():

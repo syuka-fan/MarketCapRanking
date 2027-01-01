@@ -598,7 +598,8 @@ class YahooProvider:
     name = "yahoo"
     latest_only = True
 
-    def __init__(self, settings: Settings, root: Path):
+    def __init__(self, settings: Settings, root: Path, *, require_dated_prices=False):
+        self.require_dated_prices = require_dated_prices
         self.settings = settings
         # The shared session owns retries and pacing; avoid multiplying attempts.
         YfConfig.network.retries = 0
@@ -1015,6 +1016,8 @@ class YahooProvider:
                     raise DataError(f"{ticker}: price_conflict")
                 validate_listing(quote, listing)
                 daily_close = closing_prices.get(ticker)
+                if self.require_dated_prices and daily_close is None:
+                    raise DataError(f"{ticker}: missing dated confirmation for replay")
                 if daily_close is not None:
                     if "listing" in daily_close and daily_close["listing"] != listing_identity(
                         listing
