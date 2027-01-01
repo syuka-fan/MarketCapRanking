@@ -15,6 +15,7 @@ from marketcap.historical import historical_rows, indexed
 from marketcap.models import DataError, Settings
 from marketcap.price_integrity import verify_document
 from marketcap.ranking import rank_instruments
+from marketcap.session_recovery import replay_session
 from marketcap.storage import Store, json_bytes
 
 
@@ -56,6 +57,27 @@ def check_revision(store, day, old, settings):
         result = compare_ranking(store.load(dates[idx - 1]), set(rows), coverage, settings)
         require(not result["held"], f"{day}: unsafe continuity")
     if not old:
+        if proof := coverage.get("session_recovery"):
+            require(0 < idx < len(dates) - 1, "Missing adjacent rankings")
+            bundle = read_proof(store.root, day, "session", proof["capture"])
+            document = json.loads((store.root / "closing-prices" / f"{day}.json").read_text())
+            verify_document(store.root, document)
+            confirmed = indexed(document["prices"])
+            require(document["trade_date"] == str(day), "Mismatched restored trade date")
+            replay, _ = replay_session(
+                day,
+                bundle,
+                store.load(dates[idx - 1]),
+                store.load(dates[idx + 1]),
+                settings,
+                confirmed,
+            )
+            for field in ("rankings", "prices", "securities", "policy"):
+                require(replay[field] == snapshot[field], f"{day}: unverified {field}")
+            require(
+                all(confirmed[t]["close"] == row["close"] for t, row in prices.items()),
+                "Restored ranks disagree with confirmed closes",
+            )
         return
     old_rows = indexed(old["rankings"])
     old_prices = indexed(old["prices"])

@@ -747,10 +747,10 @@ class YahooProvider:
     def _stable_universe(self, *, require_closed: bool, etf: bool = False) -> dict:
         try:
             result = self._retry_pages(require_closed, etf)
-        except DuplicateTicker:
-            if not self.settings.max_retries or self.budget.stop_reason:
+        except UniverseChanged:
+            if not self.settings.max_retries or not self.budget.can_request():
                 raise
-            print("Overlapping screener pages; collecting each exchange separately", flush=True)
+            print("Unstable screener pages; collecting each exchange separately", flush=True)
             quotes, seen, totals = [], set(), {}
             for exchange, mic in EXCHANGES.items():
                 if mic not in self.settings.exchanges:
@@ -792,7 +792,7 @@ class YahooProvider:
                 remaining = self.settings.max_retries - attempt
                 if not remaining or not self.budget.can_request():
                     raise
-                if exchange and isinstance(exc, (ExchangeMismatch, DuplicateTicker)):
+                if exchange or (attempt and not isinstance(exc, DuplicateTicker)):
                     # Requery only this partition with fresh page boundaries.
                     scan = {"size": 200 if attempt % 2 == 0 else 150}
                 if exchange is None and isinstance(exc, DuplicateTicker):
@@ -843,9 +843,13 @@ class YahooProvider:
                     raise UniverseChanged("Yahoo universe changed during pagination")
                 print(f"Yahoo provisional universe total: {expected} -> {total}", flush=True)
             expected = total
-            page = response["quotes"]
+            page = response.get("quotes")
+            if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                raise DataError("Malformed Yahoo screener page")
             if not page:
-                raise DataError("Yahoo pagination ended before the entire universe was received")
+                raise UniverseChanged(
+                    "Yahoo pagination ended before the entire universe was received"
+                )
             # Fail immediately during the session, before fetching the remaining pages.
             liquid = next((q for q in page if q.get("marketState") == "REGULAR"), None)
             if require_closed and liquid:

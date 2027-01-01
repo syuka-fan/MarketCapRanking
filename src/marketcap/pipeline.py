@@ -100,7 +100,7 @@ def collect_day(
         prior_count = len(store.load(earlier[-1])["rankings"])
         if len(groups) < prior_count * settings.minimum_universe_ratio:
             (cache_dir / "universe.json").unlink(missing_ok=True)
-            raise DataError(
+            raise RankingConflict(
                 f"{label}: universe shrank unexpectedly; review coverage before publishing"
             )
 
@@ -257,7 +257,8 @@ def run(
                     day in dates
                     and str(day) not in holds
                     and provider.name == "yahoo"
-                    and store.load(day).get("coverage", {}).get("recovery")
+                    and (coverage := store.load(day).get("coverage") or {})
+                    and (coverage.get("recovery") or coverage.get("session_recovery"))
                 ):
                     # A replay of the earlier, incomplete screener would undo a sealed repair.
                     status.setdefault("preserved_recoveries", []).append(str(day))

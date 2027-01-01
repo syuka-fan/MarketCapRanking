@@ -7,6 +7,7 @@ from pathlib import Path
 
 from marketcap.continuity import compare_ranking, omission_reasons
 from marketcap.models import Settings
+from marketcap.session_recovery import gaps
 from marketcap.storage import Store
 
 
@@ -41,7 +42,7 @@ def audit(root):
         )
         previous_set = current
         previous = snapshot
-    return dict(rankings=rows, holds=store.load_holds())
+    return dict(rankings=rows, holds=store.load_holds(), missing_sessions=gaps(store))
 
 
 if __name__ == "__main__":

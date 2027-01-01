@@ -726,3 +726,33 @@ def test_spark_uses_one_day_range_for_latest_closed_session(tmp_path, settings, 
     history_client.fetch(["ALPHA"], day, day)
     history_client.fetch(["ALPHA"], date(2026, 9, 29), day)
     assert ranges == ["1d", "1mo"]
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_conflicting_batch_checks_independent_chart_metadata(
+    tmp_path, settings, now, monkeypatch, matched
+):
+    data = bundle()
+    data["quotes"][0].update(exchange="NMS", regularMarketTime=1790799300)
+    monkeypatch.setattr(Store, "dates", lambda self: [date(2026, 9, 29)])
+    monkeypatch.setattr(Store, "load", lambda *args: {"rankings": [{"ticker": "ALPHA", "rank": 1}]})
+
+    def fetch(self, tickers, start, end):
+        bars = history(tickers, [end], 777)
+        bars["result"][0]["response"][0]["meta"]["instrumentType"] = "ETF"
+        return bars
+
+    def chart(self, ticker, day):
+        assert ticker == "ALPHA"
+        row = history([ticker], [day], 12)["result"][0]["response"][0]
+        if not matched:
+            row["meta"]["exchangeName"] = "NYQ"
+        return {"result": [row]}
+
+    monkeypatch.setattr(YahooDailyBatch, "fetch", fetch)
+    monkeypatch.setattr(YahooDailyBatch, "fetch_day", chart)
+    result = collect_market_closes(YahooProvider(settings, tmp_path), now=now, bundle=data)
+    day = data["trade_date"]
+    assert result["missing_reasons"][day] == ({} if matched else {"exchange_mismatch": 1})
+    rows = json.loads((tmp_path / "closing-prices" / f"{day}.json").read_text())["prices"]
+    assert [r["close"] for r in rows if r["ticker"] == "ALPHA"] == (["12"] if matched else [])

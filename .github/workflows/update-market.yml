@@ -76,6 +76,7 @@ jobs:
         shell: bash
         run: |
           touch "$RUNNER_TEMP/collection-start"
+          export MARKETCAP_CAPTURE_DIR="$RUNNER_TEMP/closing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           args=(--data-dir .marketcap-data/ticker-v2 --allow-provisional)
           if [[ -n "$FROM_DATE" ]]; then args+=(--from "$FROM_DATE" --max-requests 800); fi
           if [[ -n "$TO_DATE" ]]; then args+=(--to "$TO_DATE"); fi
@@ -97,16 +98,33 @@ jobs:
           if [[ "$decision" == held ]]; then echo "::warning::Ranking held for quality checks"; fi
           if [[ "$decision" == partial ]]; then echo "::warning::Partial ranking update"; fi
           if [[ "$decision" == error ]]; then exit 1; fi
+      - name: Archive isolated market inputs for offline recovery
+        if: always() && steps.prepare.outcome == 'success'
+        id: capture
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: closing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/closing-${{ github.run_id }}-${{ github.run_attempt }}/*.json
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Check immutable prices, evidence and ranking revisions
         id: integrity
         if: always() && steps.prepare.outcome == 'success'
         run: python scripts/verify_integrity.py .marketcap-data/ticker-v2
+      - name: Record consecutive scheduled errors and holds
+        if: always() && github.event_name == 'schedule' && steps.integrity.outcome == 'success'
+        env:
+          DECISION: ${{ steps.collect.outputs.decision }}
+        run: python scripts/collection_health.py .marketcap-data/ticker-v2 "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$DECISION"
       - name: Preserve snapshots, pending requests and failure status
         if: always() && steps.integrity.outcome == 'success'
         run: python scripts/data_branch.py persist
       - name: Write run summary
         id: summary
         env:
+          CAPTURE_OUTCOME: ${{ steps.capture.outcome }}
+          INTEGRITY: ${{ steps.integrity.outcome }}
           FROM_DATE: ${{ inputs.from_date }}
           TO_DATE: ${{ inputs.to_date }}
         if: always() && steps.prepare.outcome == 'success'
@@ -116,6 +134,8 @@ jobs:
           from collections import Counter
           from pathlib import Path
           from datetime import date
+          from marketcap.session_recovery import gaps
+          from marketcap.storage import Store
           started = (Path(os.environ['RUNNER_TEMP']) / 'collection-start').stat().st_mtime_ns
           root = Path('.marketcap-data/ticker-v2')
           policy = json.loads(Path('config/settings.json').read_text())
@@ -129,6 +149,18 @@ jobs:
                                     f"applied `{values['applied']}`\n")
 
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              if os.environ['CAPTURE_OUTCOME'] == 'failure':
+                  print("::warning::Recovery artifact upload failed")
+              if os.environ['INTEGRITY'] != 'success':
+                  summary.write("**Unverified working copy. Persistence and deployment blocked.**\n")
+              health = root / "collection-health.json"
+              if health.exists() and health.stat().st_mtime_ns >= started:
+                  counts = json.loads(health.read_text())
+                  summary.write(f"- Consecutive scheduled collection errors: {counts['consecutive_errors']}, holds: {counts['consecutive_holds']}\n")
+              missing_sessions = gaps(Store(root))
+              summary.write(f"- Gaps between confirmed rankings ({len(missing_sessions)}): {', '.join(missing_sessions) or 'none'}\n")
+              if missing_sessions:
+                  print(f"::warning::{len(missing_sessions)} trading sessions without confirmed rankings")
               for filename in ('close-status.json', 'status.json'):
                   path = root / filename
                   if not path.exists() or path.stat().st_mtime_ns < started:
@@ -139,9 +171,22 @@ jobs:
                           print(f"::warning::Historical recovery deferred for {day}")
                           summary.write(f"- Deferred recovery {day} — `{reason}`\n")
                       ranking_state = status['state']
+                      latest = status.get('latest_trade_date')
+                      expected = status.get('expected_trade_date')
+                      if expected and (not latest or latest < expected):
+                          print(f"::warning::Latest confirmed ranking {latest or 'unavailable'} is behind {expected}")
+                      if ranking_state == 'provisional':
+                          print("::warning::Provisional ranking only")
                       if ranking_state == 'ok':
                           ranking_state = 'confirmed'
                   if filename == 'close-status.json':
+                      if status.get('state') == 'partial':
+                          print("::warning::Partial closing prices. See missing tickers by session in the summary.")
+                      for day, missing in status.get('missing_by_date', {}).items():
+                          reasons = status.get('missing_reasons', {}).get(day, {})
+                          if missing and not reasons:
+                              reasons = dict(Counter(status.get('failed_tickers', {}).get(t, 'unresolved') for t in missing))
+                          summary.write(f"- {day} missing closes: {len(missing)}, reasons: {reasons}\n")
                       for day, rows in status.get('precision_adjustments', {}).items():
                           adjustments(f"{day} price file", rows)
                       start, end = status['start_date'], status['end_date']
@@ -181,7 +226,7 @@ jobs:
                       start = str(date.fromisoformat(os.environ['FROM_DATE'] or end))
                       target = end if start == end else f'{start} through {end}'
                   summary.write(f'## {filename}\n\n')
-                  for key in ('state', 'expected_trade_date', 'start_date', 'end_date',
+                  for key in ('state', 'latest_trade_date', 'expected_trade_date', 'start_date', 'end_date',
                               'updated_dates', 'held_dates', 'collection_failures', 'unrecoverable_dates', 'unresolved_holds', 'error'):
                       if key in status:
                           summary.write(f'- **{key}**: `{status[key]}`\n')
@@ -306,6 +351,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ "$INTEGRITY" == failure ]]; then
             echo "::error::integrity_error — data persistence and publication blocked"
+          elif [[ "$COLLECT_STEP" == failure || "$DECISION" == error ]]; then
+            echo "::error::collection_error — see collector diagnostics"
           elif [[ "$DEPLOY_JOB" == failure ]]; then
             echo "::error::deployment_error — check Pages deployment and live verification"
           fi

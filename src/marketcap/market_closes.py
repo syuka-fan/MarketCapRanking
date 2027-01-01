@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import io
 import json
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +18,7 @@ from marketcap.calendar import (
     regular_session_open,
     sessions,
 )
+from marketcap.capture import archive_capture
 from marketcap.daily_history import (
     ABSENT_DAY,
     EXCHANGES,
@@ -691,6 +693,9 @@ def collect_market_closes(
             provider.captured_universe = bundle
             atomic_json(directory / "universe.json", bundle)
 
+            if can_checkpoint:
+                archive_capture(root, str(cutoff), bundle)
+
             def checkpoint():
                 if not can_checkpoint:
                     return
@@ -783,35 +788,7 @@ def collect_market_closes(
                     f"Closing prices: {report['processed_tickers']}/{len(tickers)} tickers",
                     flush=True,
                 )
-            for pos, label in enumerate(queue):
-                target = date.fromisoformat(label)
-                quota = max(
-                    1, (provider.budget.limit - provider.budget.calls) // (len(queue) - pos)
-                )
-                print(f"Rechecking held date {label} ({pos + 1}/{len(queue)})", flush=True)
-                extra = recover_held_bars(
-                    provider,
-                    history,
-                    listings,
-                    target,
-                    report,
-                    candidate=legacy[label] if label in legacy else store.load_candidate(label),
-                    batches=batches if target == cutoff else [],
-                    current_quotes=selected,
-                    max_batches=quota,
-                    secondary=provider.secondary_prices,
-                )
-                if extra and target != cutoff:
-                    accepted = save_prices(root, label, extra, report)
-                    if len(accepted) != len(extra):
-                        provider.follow_ups.pop(label, None)
-                        report.setdefault("deferred_recoveries", {})[label] = (
-                            "conflicting historical confirmation"
-                        )
-                elif extra:
-                    for ticker, row in extra.items():
-                        daily[label][ticker] = row
-                        report["failed_tickers"].pop(ticker, None)
+            # Resolve current-session bars before spending remaining calls on older holds.
             # The batch requests always get first use of the shared HTTP budget.
             # pending is already ordered by the last confirmed ranking.
             if can_checkpoint and ranks:
@@ -820,13 +797,16 @@ def collect_market_closes(
                 candidates = [
                     ticker
                     for ticker in pending
-                    if ticker in ranks
-                    and report["failed_tickers"].get(ticker)
-                    in {
-                        ABSENT_DAY,
-                        NULL_CLOSE,
-                        NO_HISTORY,
-                    }
+                    if report["failed_tickers"].get(ticker) in {ABSENT_DAY, NULL_CLOSE, NO_HISTORY}
+                    or (
+                        report["failed_tickers"].get(ticker)
+                        in {"instrument_type_mismatch", "exchange_mismatch"}
+                        and selected.get(ticker, {}).get("quoteType") == expected_types[ticker]
+                        and EXCHANGES.get(selected[ticker].get("exchange"))
+                        == listings[ticker]["exchange"]
+                        and selected[ticker].get("sharesOutstanding")
+                        and not selected[ticker].get("corporateActions")
+                    )
                 ]
                 close_time = sessions(cutoff, cutoff)[cutoff].timestamp()
 
@@ -839,11 +819,12 @@ def collect_market_closes(
                         and datetime.fromtimestamp(stamp, NEW_YORK).date() == cutoff
                     )
                     return (
+                        ranks.get(ticker, float("inf")) > provider.settings.protected_top_ranks,
                         attempts.get(ticker, {}).get("count", 0),
-                        ranks[ticker] > provider.settings.protected_top_ranks,
+                        ticker not in ranks,
                         not late,
                         not quote.get("sharesOutstanding"),
-                        ranks[ticker],
+                        ranks.get(ticker, float("inf")),
                     )
 
                 candidates.sort(key=priority)
@@ -907,6 +888,35 @@ def collect_market_closes(
                     report["dated_chart"][ticker] = "recovered"
                     del report["failed_tickers"][ticker]
                     checkpoint()
+            for pos, label in enumerate(queue):
+                target = date.fromisoformat(label)
+                quota = max(
+                    1, (provider.budget.limit - provider.budget.calls) // (len(queue) - pos)
+                )
+                print(f"Rechecking held date {label} ({pos + 1}/{len(queue)})", flush=True)
+                extra = recover_held_bars(
+                    provider,
+                    history,
+                    listings,
+                    target,
+                    report,
+                    candidate=legacy[label] if label in legacy else store.load_candidate(label),
+                    batches=batches if target == cutoff else [],
+                    current_quotes=selected,
+                    max_batches=quota,
+                    secondary=provider.secondary_prices,
+                )
+                if extra and target != cutoff:
+                    accepted = save_prices(root, label, extra, report)
+                    if len(accepted) != len(extra):
+                        provider.follow_ups.pop(label, None)
+                        report.setdefault("deferred_recoveries", {})[label] = (
+                            "conflicting historical confirmation"
+                        )
+                elif extra:
+                    for ticker, row in extra.items():
+                        daily[label][ticker] = row
+                        report["failed_tickers"].pop(ticker, None)
             report["completed_at"] = datetime.now(UTC).isoformat()
             for day, rows in daily.items():
                 accepted = save_prices(root, day, rows, report, tickers)
@@ -915,6 +925,20 @@ def collect_market_closes(
                 daily[day] = accepted
                 missing = sorted(set(tickers) - accepted.keys())
                 report["missing_by_date"][day] = missing
+            report["missing_reasons"] = {}
+            for label, missing in report["missing_by_date"].items():
+                conflicts = set(report.get("price_conflicts", {}).get(label, []))
+                issues = report["batch_issues_by_date"].get(label, {})
+                default = "unattempted" if report.get("unattempted_batches") else "unresolved"
+                reasons = Counter()
+                for ticker in missing:
+                    reason = issues.get(ticker, report["failed_tickers"].get(ticker, default))
+                    if label == str(cutoff):
+                        reason = report["dated_chart"].get(ticker, reason)
+                    if ticker in conflicts:
+                        reason = "price_conflict"
+                    reasons[reason] += 1
+                report["missing_reasons"][label] = dict(reasons)
             report["counts_by_date"] = {day: len(rows) for day, rows in daily.items()}
             report["state"] = "partial" if any(report["missing_by_date"].values()) else "ok"
             report["completed_at"] = datetime.now(UTC).isoformat()
@@ -937,6 +961,8 @@ def collect_market_closes(
                     "dated_chart": report["dated_chart"],
                     "prices": list(daily[str(cutoff)].values()),
                 }
+                if can_checkpoint:
+                    archive_capture(root, str(cutoff), bundle, provider.captured_closes)
                 if scheduled:
                     if report["missing_by_date"][str(cutoff)]:
                         atomic_json(retry_path, provider.captured_closes)

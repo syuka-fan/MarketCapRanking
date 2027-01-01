@@ -437,3 +437,23 @@ def test_restart_overlapping_pages_without_mixing_scans(
         scans.append((True, 200))
     assert calls == [(asc, size, i) for asc, size in scans for i in (0, 1)]
     assert len(provider.screener_issues) == len(scans) - 1
+
+
+def test_repeated_short_scan_uses_only_complete_partitions(tmp_path, settings, monkeypatch):
+    provider = YahooProvider(replace(settings, max_retries=1, exchanges=("XNYS",)), tmp_path)
+    calls = []
+
+    def screen(offset, exchange=None, **options):
+        calls.append((offset, exchange))
+        if exchange:
+            return {"total": 1, "quotes": [quote("BETA", exchange="NYQ")]}
+        if options.get("size") == 1:
+            return {"total": 1}
+        return {"total": 2, "quotes": [quote()] if offset == 0 else []}
+
+    monkeypatch.setattr(provider, "screen", screen)
+    monkeypatch.setattr(provider, "_text", lambda url: "directory")
+    monkeypatch.setattr("marketcap.providers.yahoo.time.sleep", lambda seconds: None)
+    result = provider.fetch_universe(require_closed=True)
+    assert calls == [(0, None), (1, None)] * 2 + [(0, "NYQ"), (0, None)]
+    assert [q["symbol"] for q in result["quotes"]] == ["BETA"]
