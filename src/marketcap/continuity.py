@@ -31,6 +31,8 @@ def omission_reasons(coverage: dict) -> dict[str, str]:
             code = "exchange_mismatch"
         elif "price_conflict" in reason:
             code = "price_conflict"
+        elif "listing identity conflict" in reason:
+            code = "identity_conflict"
         elif "shares outstanding" in reason:
             code = "invalid_shares"
         elif "company name" in reason:

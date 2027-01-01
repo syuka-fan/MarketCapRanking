@@ -121,3 +121,17 @@ test('50 comparisons follow period and date changes with incomplete histories', 
   await page.locator('#period').selectOption('1');
   await expect(page.locator('#chart-count')).toHaveText(/50개 종목 · 2[0-3]개 거래일/);
 });
+
+test('review flags distinguish missing sessions and price-only days', async ({page}) => {
+  const fixture = createMarketFixture(26, 5);
+  const dates = fixture.index.dates;
+  fixture.index.axis_dates = [...dates];
+  fixture.index.price_dates = [dates[1]];
+  dates.splice(1, 1);
+  fixture.days[dates.at(-1)!].rows[0].quality = 'provider_conflict';
+  await mockMarket(page, fixture);
+  await page.goto('/');
+  await expect(page.locator('.quality-flag')).toHaveText('공급처 불일치');
+  await expect(page.locator('body')).toContainText('순위 미확정 1거래일');
+  await expect(page.locator('body')).toContainText('종가만 보관한 날은 1일');
+});

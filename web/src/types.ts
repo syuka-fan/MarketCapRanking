@@ -8,6 +8,7 @@ export interface Row extends Point {
   security_type: string;
   shares_outstanding: string;
   shares_source: string;
+  quality?: string;
   rank_change: number | null;
   change_state: 'known' | 'new' | 'baseline' | 'gap' | 'returning';
 }

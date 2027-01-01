@@ -44,6 +44,22 @@ from marketcap.storage import Store, atomic_json
 METHOD = "ticker_price_x_ticker_shares_outstanding_v2"
 
 
+def previous_listings(store, dates, needed):
+    """Compare each returning listing to its most recent observation."""
+    for start in reversed(dates):
+        if not needed:
+            break
+        snap = store.load(start)
+        rows = {r["ticker"]: r for r in snap["rankings"] if r["ticker"] in needed}
+        if not rows:
+            continue
+        prices = {r["ticker"]: r["close"] for r in snap["prices"]}
+        securities = {r["ticker"]: r for r in snap["securities"]}
+        for t, r in rows.items():
+            needed.remove(t)
+            yield start, r, prices[t], securities[t]
+
+
 def ticker_capitalization(quote: dict) -> dict:
     """Use the listed share class/ADR/ETF units, never issuer-equivalent shares or AUM."""
     price = positive(quote.get("regularMarketPrice"), "ticker price")
@@ -1057,22 +1073,44 @@ class YahooProvider:
             quoted += len(recovered)
             self.coverage["quoted_eligible"] = quoted
         target = date.fromisoformat(day)
+        # Also inspect supplements and first listings, which have no prior ratio.
+        changes = {}
+        for ticker, row in list(validated.items()):
+            if (
+                listings[ticker]["security_type"] == "ETF"
+                and positive(row["sharesOutstanding"], "ETF units") <= 1
+            ):
+                del validated[ticker]
+                changes[ticker] = {"blocked": True, "reason": "low_units"}
+                excluded.append(
+                    {"ticker": ticker, "reason": f"{ticker}: suspicious ETF shares outstanding"}
+                )
         previous = store.load(target) if store.has_snapshot(target) else None
         earlier = [d for d in store.dates() if d < target]
         if earlier:
             existing = {row["ticker"] for row in previous["rankings"]} if previous else set()
-            adjacent = previous_session(target) == earlier[-1]
+            last_session = previous_session(target)
             observations = {q["symbol"]: q for q in bundle["quotes"]}
-            changes = {}
-            baseline = store.load(earlier[-1])
-            previous_prices = {r["ticker"]: r["close"] for r in baseline["prices"]}
-            for old in baseline["rankings"]:
+            for start, old, old_price, security in previous_listings(
+                store, earlier, set(validated) - existing
+            ):
                 t = old["ticker"]
+                adjacent = last_session == start
                 if (
-                    t in existing
-                    or t not in validated
-                    or old["security_type"] != listings[t]["security_type"]
+                    old["security_type"] != listings[t]["security_type"]
+                    or security["exchange"] != listings[t]["exchange"]
+                    or (
+                        start != earlier[-1]
+                        and security["company_name"] != listings[t]["display_name"]
+                    )
                 ):
+                    del validated[t]
+                    changes[t] = {
+                        "blocked": True,
+                        "reason": "identity_conflict",
+                        "baseline": str(start),
+                    }
+                    excluded.append({"ticker": t, "reason": f"{t}: listing identity conflict"})
                     continue
                 current = validated[t]
                 observed = observations.get(t, {})
@@ -1095,23 +1133,27 @@ class YahooProvider:
                     adjacent=adjacent,
                     corporate_action=action_evidence(
                         observed.get("corporateActions"),
-                        earlier[-1],
+                        start,
                         target,
                         old["shares_outstanding"],
                         current["sharesOutstanding"],
-                        previous_prices[t],
+                        old_price,
                         current["regularMarketPrice"],
                     ),
                 )
                 if change:
-                    changes[t] = change
+                    changes[t] = {
+                        **change,
+                        "baseline": str(start),
+                        "returning": start != earlier[-1],
+                    }
                     if change["blocked"]:
                         del validated[t]
                         excluded.append(
                             {"ticker": t, "reason": f"{t}: unverified shares outstanding change"}
                         )
-            if changes:
-                self.coverage["share_changes"] = changes
+        if changes:
+            self.coverage["share_changes"] = changes
         self.coverage["excluded_quotes"] = excluded
         self.coverage["rankable_tickers"] = len(validated)
         self.coverage["by_type"] = coverage_by_type(listings, validated, self.settings)

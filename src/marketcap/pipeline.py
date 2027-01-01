@@ -261,8 +261,14 @@ def run(
                     day in dates
                     and str(day) not in holds
                     and provider.name == "yahoo"
-                    and (coverage := store.load(day).get("coverage") or {})
-                    and (coverage.get("recovery") or coverage.get("session_recovery"))
+                    and (published := store.load(day))
+                    and (
+                        published.get("correction")
+                        or any(
+                            (published.get("coverage") or {}).get(k)
+                            for k in ("recovery", "session_recovery")
+                        )
+                    )
                 ):
                     # A replay of the earlier, incomplete screener would undo a sealed repair.
                     status.setdefault("preserved_recoveries", []).append(str(day))

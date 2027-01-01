@@ -8,6 +8,10 @@ import './style.css';
 echarts.use([LineChart, GridComponent, TooltipComponent, DataZoomComponent, AriaComponent, CanvasRenderer]);
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const qualityLabels: Record<string,string> = {
+  low_units: '발행좌수 확인 필요', provider_conflict: '공급처 불일치', timing_mismatch: '분할 반영 확인 필요',
+  identity_conflict: '종목 식별 확인 필요', split_consistent: '분할 변동 관찰', insufficient_evidence: '변동 검토 필요', corrected: '정정됨'
+};
 const escape = (value: unknown) => String(value).replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]!));
@@ -116,7 +120,7 @@ function renderTable() {
   $('rows').innerHTML = filtered.slice(0, pageSize).map(r => `
     <tr class="${selected.has(r.instrument_id) ? 'is-selected' : ''}">
       <td class="rank">${r.rank.toString().padStart(2, '0')}</td>
-      <td><div class="company-cell"><span class="avatar" style="--company-color:${color(r.instrument_id)}">${escape(r.company_name.slice(0, 1))}</span><span><strong>${escape(r.company_name)}</strong><span class="tickers">${escape(r.ticker)} · ${r.security_type === 'CS' ? '보통주' : escape(r.security_type)}</span></span></div></td>
+      <td><div class="company-cell"><span class="avatar" style="--company-color:${color(r.instrument_id)}">${escape(r.company_name.slice(0, 1))}</span><span><strong>${escape(r.company_name)}</strong>${r.quality ? '<span class="quality-flag">' + escape(qualityLabels[r.quality] ?? '검토 필요') + '</span>' : ''}<span class="tickers">${escape(r.ticker)} · ${r.security_type === 'CS' ? '보통주' : escape(r.security_type)}</span></span></div></td>
       <td class="numeric prices">${r.prices.map(p => `<div>${r.prices.length > 1 ? `<small>${escape(p.ticker)}</small> ` : ''}${usd.format(p.close)}${p.carried ? ` <small>${p.carried === 'quote' ? '이전 시세' : '이전 발행수'}</small>` : ''}${p.quoted_at ? ` <small>${escape(new Date(p.quoted_at).toLocaleTimeString('ko-KR', { timeZone: 'America/New_York', hour12: false }))} ET</small>` : ''}${p.quote_date && p.quote_date !== displayedDate ? ` <small>(${escape(p.quote_date)} 최종 체결)</small>` : ''}</div>`).join('')}</td>
       <td class="numeric market-cap" title="${usd.format(r.market_cap_usd)} · 발행수 ${number.format(Number(r.shares_outstanding))} · ${escape(r.shares_source)}">${cap(r.market_cap_usd)}</td><td class="numeric">${change(r)}</td>
       <td><button class="compare ${selected.has(r.instrument_id) ? 'active' : ''}" data-company="${escape(r.instrument_id)}" aria-label="${escape(r.company_name)} (${escape(r.ticker)}) 비교" aria-pressed="${selected.has(r.instrument_id)}">${selected.has(r.instrument_id) ? '✓' : '+'}</button></td>
@@ -190,7 +194,7 @@ async function renderChart() {
 const reasonNames: Record<string, string> = {
   price_conflict: '종가 불일치', wrong_date: '거래일 불일치', late_quote: '마감 시각 초과', invalid_shares: '발행주식 수 오류',
   instrument_type_mismatch: '상품 유형 불일치', exchange_mismatch: '거래소 불일치',
-  missing_name: '종목명 누락', unquoted: '시세 미수신', left_directory: '대상 명부에서 제외', other: '기타 검증 실패',
+  identity_conflict: '종목 식별 불일치', missing_name: '종목명 누락', unquoted: '시세 미수신', left_directory: '대상 명부에서 제외', other: '기타 검증 실패',
 };
 
 function showOmissions(id: string, label: string, omissions: Record<string, string>) {
@@ -211,7 +215,7 @@ async function loadDay(resetSelection = false) {
   const request = ++dayRequest;
   try {
     const day = $<HTMLSelectElement>('date').value;
-    const result = await json<{ rows: Row[]; omissions?: Record<string, string>; coverage?: Partial<Index['coverage']> }>(`days/${day}.json`);
+    const result = await json<{ comparison_day?: string | null; rows: Row[]; omissions?: Record<string, string>; coverage?: Partial<Index['coverage']> }>(`days/${day}.json`);
     if (request !== dayRequest) return;
     rows = result.rows;
     displayedDate = day;
@@ -230,8 +234,12 @@ async function loadDay(resetSelection = false) {
     }
     const coverage = result.coverage ?? (day === index.dates.at(-1) ? index.coverage : undefined);
     const dayMessages = [];
+    const flagged = rows.filter(r => r.quality && r.quality !== 'corrected' && r.quality !== 'split_consistent').length;
+    if (flagged) dayMessages.push('검토 표시 ' + number.format(flagged) + '개 · 급변이나 자료 불일치가 감지됐으며 오류 여부는 미확정입니다.');
+    if (result.comparison_day) dayMessages.push('순위 변동 기준일 ' + result.comparison_day + '.');
+    if (rows.some(r => r.change_state === 'gap')) dayMessages.push('직전 거래일 순위가 없어 순위 변동을 계산하지 않았습니다.');
     if (coverage?.directory_eligible) {
-      dayMessages.push(day + ' 대상 ' + number.format(coverage.directory_eligible) + '개 중 ' + number.format(rows.length) + '개를 순위에 포함했습니다.');
+      dayMessages.push(day + ' 대상 ' + number.format(coverage.directory_eligible) + '개 중 ' + number.format(rows.length) + '개를 순위에 포함했습니다. 반영률 ' + (100 * rows.length / coverage.directory_eligible).toFixed(2) + '%.');
       if (coverage.by_type) dayMessages.push(Object.entries(coverage.by_type).map(([kind, value]) =>
         (kind === 'CS' ? '보통주' : kind) + ' ' + number.format(value.ranked) + '개').join(' · '));
       if (coverage.is_partial) dayMessages.push('일부 종목의 가격 또는 발행주식 수를 확인하지 못했습니다.');
@@ -328,6 +336,12 @@ async function boot() {
     if (!index.is_demo) $('method-text').textContent += ' 가격: Yahoo Finance, 티커별 발행수: TradingView 우선·Yahoo 보완, 한국어 이름·ADR 분류 보완: 한투 공개 종목 명부. 한투 앱과 시세·발행수 갱신 시점이 달라 순위가 다를 수 있습니다.';
     $('source').textContent = `${index.is_demo ? 'FICTIONAL DEMO' : 'YAHOO · TRADINGVIEW · KIS 명부'} · USD`;
     const messages = [];
+    const closedSet = new Set(closedDates);
+    const gaps = index.axis_dates.filter(d => closedDates.length && d >= closedDates[0] && d <= closedDates.at(-1)! && !closedSet.has(d));
+    if (gaps.length) {
+      const withPrices = gaps.filter(d => priceDates.includes(d));
+      messages.push('순위 미확정 ' + gaps.length + '거래일 · ' + gaps.join(', ') + '. 이 중 종가만 보관한 날은 ' + withPrices.length + '일입니다.');
+    }
     if (index.is_demo) messages.push('데모 미리보기 — 가상 종목과 합성 데이터입니다. 실제 주가·시가총액이 아닙니다.');
     if (Object.values(index.close_status?.price_conflicts ?? {}).some(items => items.length))
       messages.push('종가가 일치하지 않는 종목은 기존 검증값을 유지했습니다.');

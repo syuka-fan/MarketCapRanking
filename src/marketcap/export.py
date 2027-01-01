@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -27,6 +28,19 @@ def export_site(root: Path, destination: Path) -> None:
 def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     store = Store(root)
     closed_dates = store.dates()
+    flags = {}
+    revisions = {}
+    if audit := os.getenv("MARKETCAP_RANK_AUDIT"):
+        report = json.loads(Path(audit).read_bytes())
+        revisions = {x["day"]: x["revision"] for x in report["snapshots"]}
+        if sorted(revisions) != list(map(str, closed_dates)):
+            raise ValueError("Audit dates differ from published rankings")
+        for e in report["events"]:
+            flags.setdefault(e["day"], {})[e["ticker"]] = e["reason"]
+        for e in report["pending_splits"]:
+            flags.setdefault(e["day"], {}).setdefault(e["ticker"], "timing_mismatch")
+        for e in report["small_etfs"]:
+            flags.setdefault(e["day"], {})[e["ticker"]] = "low_units"
     provisional_path = root / "provisional.json"
     provisional = json.loads(provisional_path.read_text()) if provisional_path.exists() else None
     if provisional and closed_dates and provisional["trade_date"] <= str(closed_dates[-1]):
@@ -89,6 +103,14 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     for day in dates:
         is_provisional = bool(provisional and str(day) == provisional["trade_date"])
         snapshot = provisional if is_provisional else store.load(day)
+        if revisions and not is_provisional:
+            from marketcap.historical_audit import fingerprint
+
+            if fingerprint(snapshot) != revisions[str(day)]:
+                raise ValueError("Audit does not match published revision")
+        flags_today = flags.get(str(day), {}).copy()
+        for ticker in snapshot.get("corrected_tickers", []):
+            flags_today[ticker] = "corrected"
         has_prior = prior_day == previous_session(day)
         previous = previous_ranks if has_prior else {}
         quotes: dict[str, list] = {}
@@ -112,6 +134,11 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             rows.append(
                 {
                     **rank,
+                    **(
+                        {"quality": flags_today[rank["ticker"]]}
+                        if rank["ticker"] in flags_today
+                        else {}
+                    ),
                     "market_cap_usd": float(rank["market_cap_usd"]),
                     "rank_change": change,
                     "change_state": change_state,
@@ -142,6 +169,7 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
         atomic_json(
             destination / "days" / f"{day}.json",
             {
+                "comparison_day": str(prior_day) if has_prior else None,
                 "date": day.isoformat(),
                 "is_final_close": not is_provisional,
                 "rows": rows,

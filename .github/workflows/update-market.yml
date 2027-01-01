@@ -156,7 +156,16 @@ jobs:
       - name: Check immutable prices, evidence and ranking revisions
         id: integrity
         if: always() && steps.replay.outcome == 'success'
-        run: python scripts/verify_integrity.py .marketcap-data/ticker-v2
+        run: |
+          python scripts/verify_integrity.py .marketcap-data/ticker-v2
+          python scripts/audit_rankings.py .marketcap-data/ticker-v2 "$RUNNER_TEMP/audit.json"
+      - name: Archive ranking diagnostics
+        if: always() && steps.integrity.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ranking-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/audit.json
+          retention-days: 30
       - name: Record consecutive scheduled errors and holds
         if: always() && github.event_name == 'schedule' && steps.integrity.outcome == 'success'
         env:
@@ -208,8 +217,21 @@ jobs:
                   summary.write(f"- Published stored data through {target} without a live refresh.\n")
               missing_sessions = gaps(Store(root))
               summary.write(f"- Gaps between confirmed rankings ({len(missing_sessions)}): {', '.join(missing_sessions) or 'none'}\n")
-              if missing_sessions:
-                  print(f"::warning::{len(missing_sessions)} trading sessions without confirmed rankings")
+              known = set(json.loads(Path("config/reviewed_gaps.json").read_bytes()))
+              added = sorted(set(missing_sessions) - known)
+              if added:
+                  print("::warning::New gaps in confirmed rankings " + ", ".join(added))
+              if len(missing_sessions) > len(added):
+                  print(f"::warning::{len(missing_sessions)-len(added)} known trading sessions without confirmed rankings")
+              audit = Path(os.environ["RUNNER_TEMP"]) / "audit.json"
+              if audit.is_file():
+                  report = json.loads(audit.read_bytes())
+                  newest = report["snapshots"][-1]
+                  observed = [r for r in report["snapshots"] if r["day"] > "2026-12-31"]
+                  summary.write(f"- Post-release confirmed sessions {len(observed)} / 3 minimum · latest {newest['by_type']} · blocked {newest['blocked']}\n")
+                  alerts = Counter(e["reason"] for e in report["events"] if e["day"] == newest["day"])
+                  summary.write(f"- Latest audit {newest['day']} · {newest['ranked']} ranked · {alerts} · excluded {newest['omissions']}\n")
+                  summary.write(f"- Historical share jumps by factor {report['counts']} · {report['reappearances']} after absence · {len(report['small_etfs'])} low ETF observations\n")
               for filename in ('close-status.json', 'status.json'):
                   path = root / filename
                   if not path.exists() or path.stat().st_mtime_ns < started:
@@ -320,6 +342,8 @@ jobs:
                   print(f'target_dates={target}', file=output)
           PY
       - name: Export last validated data and current status
+        env:
+          MARKETCAP_RANK_AUDIT: ${{ runner.temp }}/audit.json
         run: marketcap export --data-dir .marketcap-data/ticker-v2
       - name: Build site
         working-directory: web

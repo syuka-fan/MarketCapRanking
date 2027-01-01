@@ -14,6 +14,7 @@ NOTICE = {"CS": Decimal(".05"), "ADR": Decimal(".10"), "ETF": Decimal(".20")}
 def action_evidence(actions, start, end, old_units, new_units, old_price, new_price):
     """Classify effective events without manufacturing adjusted prices or units."""
     ratio = Decimal(1)
+    seen = set()
     split = False
     for event in actions or []:
         try:
@@ -25,6 +26,9 @@ def action_evidence(actions, start, end, old_units, new_units, old_price, new_pr
                 continue
             if meta["eventType"] != "SPLIT":
                 return "review"
+            if effective in seen:
+                return "split_conflict"
+            seen.add(effective)
             numerator, denominator = meta["splitRatio"].split(":")
             ratio *= positive(numerator, "split numerator") / positive(
                 denominator, "split denominator"
@@ -34,13 +38,12 @@ def action_evidence(actions, start, end, old_units, new_units, old_price, new_pr
             return "review"
     if not split:
         return None
-    # Both movements must be multiplicatively closer to the declared split
-    # than to no adjustment. This never replaces the actual reported counts.
+    # Reject direction-only matches that are orders of magnitude off.
     shares = positive(new_units, "new units") / positive(old_units, "prior units")
     inverse_price = positive(old_price, "prior price") / positive(new_price, "new price")
 
     def fits(value):
-        return max(value / ratio, ratio / value) < max(value, 1 / value)
+        return max(value / ratio, ratio / value) < min(Decimal(2), max(value, 1 / value))
 
     return "split_consistent" if fits(shares) and fits(inverse_price) else "split_conflict"
 
@@ -52,6 +55,7 @@ def share_change(prior, units, source, observed=None, *, adjacent=True, corporat
     if not corporate_action and abs(new - old) < old * NOTICE[kind]:
         return None
     extreme = max(old, new) >= 10 * min(old, new)
+    high_risk = max(old, new) >= 100 * min(old, new)
     unit_error = max(old, new) >= 1000 * min(old, new)
     split = corporate_action == "split_consistent"
     # A second value must come from the same listing's original Yahoo quote,
@@ -71,11 +75,14 @@ def share_change(prior, units, source, observed=None, *, adjacent=True, corporat
         "corroborated": corroborated,
         "adjacent": adjacent,
         "extreme": extreme,
+        "high_risk": high_risk,
+        "provider_changed": source != prior["shares_source"],
         "corporate_action": corporate_action,
         # A multi-session difference cannot establish a one-session jump.
         "blocked": bool(
             unit_error
-            or corporate_action == "split_conflict"
+            or (high_risk and not split)
+            or corporate_action in ("split_conflict", "review")
             or (not corroborated and not split and (adjacent and extreme or corporate_action))
         ),
     }
@@ -111,6 +118,14 @@ def validate_snapshot(snapshot, previous=None):
             and r.get("trade_date", str(day)) == str(day)
         ):
             raise DataError(f"{day}: inconsistent identity or source {t}")
+        if (
+            r["security_type"] == "ETF"
+            and positive(r["shares_outstanding"], "ETF units") <= 1
+            and (
+                t not in inherited or inherited[t]["shares_outstanding"] != r["shares_outstanding"]
+            )
+        ):
+            raise DataError(f"{day}: suspicious ETF units {t}")
         stamp = r.get("shares_captured_at")
         # Pre-timestamp rows may only survive unchanged, including their original units.
         unchanged = t in inherited and {**inherited[t], "rank": r["rank"]} == r

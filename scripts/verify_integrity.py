@@ -12,6 +12,7 @@ from restore_held_prices import original_capture
 
 from marketcap.capture import read_capture, verify_archive
 from marketcap.continuity import compare_ranking, complete_evidence
+from marketcap.correction import identifier, propose
 from marketcap.historical import historical_rows, indexed
 from marketcap.models import DataError, Settings
 from marketcap.price_integrity import verify_document
@@ -174,7 +175,7 @@ def check_revision(store, day, old, settings):
     print(day, "replayed historical additions", len(added))
 
 
-def verify_changes(root, allow_restore=False):
+def verify_changes(root, allow_restore=False, approval=None):
     store = Store(root)
     settings = Settings.read(Path("config/settings.json"))
 
@@ -207,10 +208,21 @@ def verify_changes(root, allow_restore=False):
                 f"{label}: cannot hide a valid confirmed ranking",
             )
     archives = set()
+    reviewed = False
     for name in sorted(files):
         rel = Path(name).relative_to(root.name)
         path = root / rel
         exists = name in tracked
+        if rel.parts[0] == "corrections":
+            require(
+                not exists
+                and len(rel.parts) == 3
+                and approval
+                and path.name == f"{approval}.json"
+                and identifier(json.loads(path.read_bytes())) == approval
+                and f"{root.name}/snapshots/{path.parent.name}/current.json" in files,
+                "Unapproved correction proof",
+            )
         if rel.parts[0] == "share-evidence":
             if exists or len(rel.parts) != 4:
                 raise DataError(f"Immutable share evidence modified: {name}")
@@ -270,7 +282,30 @@ def verify_changes(root, allow_restore=False):
             ).hexdigest()
             require(digest == revision, "Snapshot content does not match revision")
             require(day in store.dates(), f"{day}: changed a hidden ranking")
-            check_revision(store, day, old, settings)
+            if approval:
+                require(
+                    not reviewed
+                    and old is not None
+                    and len(approval) == 64
+                    and all(c in "0123456789abcdef" for c in approval),
+                    "Invalid correction scope",
+                )
+                packet = json.loads(
+                    (root / "corrections" / str(day) / (approval + ".json")).read_bytes()
+                )
+                require(
+                    identifier(packet) == approval and propose(root, old, packet) == new,
+                    "Unverified correction",
+                )
+                reviewed = True
+            else:
+                require(
+                    new.get("correction") == (old or {}).get("correction")
+                    and new.get("corrected_tickers") == (old or {}).get("corrected_tickers"),
+                    "Changed correction history",
+                )
+                check_revision(store, day, old, settings)
+    require(not approval or reviewed, "No matching correction")
     print("Validated changed records", len(files))
 
 
@@ -278,5 +313,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--allow-held-restore", action="store_true")
+    parser.add_argument("--approved-correction")
     args = parser.parse_args()
-    verify_changes(args.root.resolve(), args.allow_held_restore)
+    verify_changes(args.root.resolve(), args.allow_held_restore, args.approved_correction)
