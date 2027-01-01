@@ -11,7 +11,7 @@ from pathlib import Path
 from marketcap.calendar import previous_session, sessions
 from marketcap.continuity import omission_reasons
 from marketcap.market_closes import export_closes
-from marketcap.storage import Store, atomic_json
+from marketcap.storage import Store, atomic_json, json_bytes
 
 
 def export_site(root: Path, destination: Path) -> None:
@@ -30,12 +30,39 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     closed_dates = store.dates()
     flags = {}
     revisions = {}
+    factors = {}
+    price_reviews = {}
     if audit := os.getenv("MARKETCAP_RANK_AUDIT"):
-        report = json.loads(Path(audit).read_bytes())
+        from marketcap.historical_audit import scan
+
+        raw_report = Path(audit).read_bytes()
+        report = json.loads(raw_report)
+        trusted = os.getenv("MARKETCAP_AUDIT_SHA256")
+        if trusted and hashlib.sha256(raw_report).hexdigest() != trusted:
+            raise ValueError("Untrusted audit content")
         revisions = {x["day"]: x["revision"] for x in report["snapshots"]}
         if sorted(revisions) != list(map(str, closed_dates)):
             raise ValueError("Audit dates differ from published rankings")
+        if not trusted:
+            # With no separate CI attestation the report is only a revision
+            # selector. Derive every public label independently.
+            recomputed = scan(root)
+            if recomputed["snapshots"] != report["snapshots"]:
+                raise ValueError("Audit metadata differs from original evidence")
+            report = recomputed
+        price_reviews = report.get("price_reviews", {})
+        for e in report["provider_comparisons"]:
+            factors.setdefault(e["day"], {})[e["ticker"]] = e["factor"]
+            flags.setdefault(e["day"], {})[e["ticker"]] = "provider_conflict"
         for e in report["events"]:
+            if e["reason"] not in {
+                "split_consistent",
+                "timing_mismatch",
+                "provider_conflict",
+                "identity_conflict",
+                "insufficient_evidence",
+            }:
+                raise ValueError("Unrecognized audit flag")
             flags.setdefault(e["day"], {})[e["ticker"]] = e["reason"]
         for e in report["pending_splits"]:
             flags.setdefault(e["day"], {}).setdefault(e["ticker"], "timing_mismatch")
@@ -109,6 +136,11 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             if fingerprint(snapshot) != revisions[str(day)]:
                 raise ValueError("Audit does not match published revision")
         flags_today = flags.get(str(day), {}).copy()
+        if not is_provisional:
+            from marketcap.correction import verify_history
+
+            verify_history(root, snapshot)
+        ratios = factors.get(str(day), {})
         for ticker in snapshot.get("corrected_tickers", []):
             flags_today[ticker] = "corrected"
         has_prior = prior_day == previous_session(day)
@@ -134,6 +166,16 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             rows.append(
                 {
                     **rank,
+                    **(
+                        {"history_close": price_reviews[str(day)][rank["ticker"]][1]}
+                        if rank["ticker"] in price_reviews.get(str(day), {})
+                        else {}
+                    ),
+                    **(
+                        {"provider_factor": ratios[rank["ticker"]]}
+                        if rank["ticker"] in ratios
+                        else {}
+                    ),
                     **(
                         {"quality": flags_today[rank["ticker"]]}
                         if rank["ticker"] in flags_today
@@ -274,47 +316,47 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             f"instruments/{item['history_file']}" for item in list(instrument_index.values())[:10]
         )
     hashes = {name: hashlib.sha256((destination / name).read_bytes()).hexdigest() for name in files}
-    atomic_json(
-        destination / "index.json",
-        {
-            "schema_version": 2,
-            "file_sha256": hashes,
-            "publication_id": hashlib.sha256(
-                json.dumps(
-                    {
-                        "status": status,
-                        "file_sha256": hashes,
-                        "latest": latest,
-                        "closing_prices": close_summary,
-                        "close_history_sha256": close_history_hash,
-                    },
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest(),
-            "dates": [str(d) for d in dates],
-            "closed_dates": [str(d) for d in closed_dates],
-            "price_dates": price_dates,
-            "close_history_file": "close-history.csv" if price_dates else None,
-            "close_history_sha256": close_history_hash,
-            "close_status": close_summary,
-            "provisional_date": provisional["trade_date"] if provisional else None,
-            "confirmed_file": "confirmed-rankings.csv" if provisional and closed_dates else None,
-            "provisional_at": provisional["collected_at"] if provisional else None,
-            "axis_dates": [str(d) for d in axis_dates],
-            "status": status,
-            "is_demo": latest["is_demo"] if latest else False,
-            "source": latest["source"] if latest else "yahoo" if price_dates else None,
-            "coverage": latest.get("coverage") if latest else None,
-            "method": (
-                "장중·잠정 티커별 가격 × 해당 티커 발행수 (종가 이력에서 제외)"
-                if provisional
-                else "티커별 본장 종가 × 해당 티커 발행수 (보통주·ADR·ETF, 티커 병합 없음)"
-                if latest and latest["source"] == "yahoo"
-                else "가상 데이터의 티커별 시가총액"
-                if latest and latest["is_demo"]
-                else "확인된 종가 이력 (시가총액·순위 원본 미확인)"
-            ),
-            "scope": f"{scope} / Yahoo·Nasdaq 명부에서 확인되는 USD 보통주·ADR·ETF",
-            "instruments": list(instrument_index.values()),
-        },
-    )
+    members = {f"days/{d}.json" for d in dates}
+    members.update(f"instruments/{r['history_file']}" for r in instrument_index.values())
+    members.update(files)
+    if price_dates:
+        members.add("close-history.csv")
+    entries = {}
+    for name in sorted(members):
+        content = (destination / name).read_bytes()
+        entries[name] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+    manifest = {"version": 1, "files": entries}
+    atomic_json(destination / "manifest.json", manifest)
+    hashes["manifest.json"] = hashlib.sha256(json_bytes(manifest)).hexdigest()
+    index = {
+        "schema_version": 2,
+        "file_sha256": hashes,
+        "manifest_version": 1,
+        "dates": [str(d) for d in dates],
+        "closed_dates": [str(d) for d in closed_dates],
+        "price_dates": price_dates,
+        "close_history_file": "close-history.csv" if price_dates else None,
+        "close_history_sha256": close_history_hash,
+        "close_status": close_summary,
+        "provisional_date": provisional["trade_date"] if provisional else None,
+        "confirmed_file": "confirmed-rankings.csv" if provisional and closed_dates else None,
+        "provisional_at": provisional["collected_at"] if provisional else None,
+        "axis_dates": [str(d) for d in axis_dates],
+        "status": status,
+        "is_demo": latest["is_demo"] if latest else False,
+        "source": latest["source"] if latest else "yahoo" if price_dates else None,
+        "coverage": latest.get("coverage") if latest else None,
+        "method": (
+            "장중·잠정 티커별 가격 × 해당 티커 발행수 (종가 이력에서 제외)"
+            if provisional
+            else "티커별 본장 종가 × 해당 티커 발행수 (보통주·ADR·ETF, 티커 병합 없음)"
+            if latest and latest["source"] == "yahoo"
+            else "가상 데이터의 티커별 시가총액"
+            if latest and latest["is_demo"]
+            else "확인된 종가 이력 (시가총액·순위 원본 미확인)"
+        ),
+        "scope": f"{scope} / Yahoo·Nasdaq 명부에서 확인되는 USD 보통주·ADR·ETF",
+        "instruments": list(instrument_index.values()),
+    }
+    index["publication_id"] = hashlib.sha256(json_bytes(index)).hexdigest()
+    atomic_json(destination / "index.json", index)

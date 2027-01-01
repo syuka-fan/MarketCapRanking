@@ -12,6 +12,16 @@ const qualityLabels: Record<string,string> = {
   low_units: '발행좌수 확인 필요', provider_conflict: '공급처 불일치', timing_mismatch: '분할 반영 확인 필요',
   identity_conflict: '종목 식별 확인 필요', split_consistent: '분할 변동 관찰', insufficient_evidence: '변동 검토 필요', corrected: '정정됨'
 };
+const matchesReview = (row: Row, mode: string) => {
+  switch (mode) {
+    case '': return true;
+    case 'review': return Boolean(row.history_close || row.provider_factor || (row.quality && !['corrected', 'split_consistent'].includes(row.quality)));
+    case 'price': return row.history_close !== undefined;
+    case 'two': return Number(row.provider_factor) >= 2;
+    case 'ten': return Number(row.provider_factor) >= 10;
+    default: return row.quality === mode;
+  }
+};
 const escape = (value: unknown) => String(value).replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]!));
@@ -62,6 +72,10 @@ $('app').innerHTML = `
     </section>
     <section class="panel table-panel" aria-labelledby="table-heading">
       <div class="section-top"><div><div class="eyebrow">DAILY RANKING</div><h2 id="table-heading">시가총액 순위</h2></div><div class="table-tools"><label class="search-label"><span class="sr-only">종목명 또는 티커 검색</span><input id="search" type="search" placeholder="종목명 또는 티커 검색" disabled /></label><label><span class="sr-only">거래일 선택</span><select id="date" disabled><option>거래일 선택</option></select></label><a id="download" class="download" hidden>최신 종가 CSV ↗</a></div></div>
+      <div id="review-panel" hidden>
+        <label>검토 항목 <select id="review-filter" aria-label="검토 항목"></select></label>
+        <span id="review-note"></span>
+      </div>
       <div class="table-scroll"><table><thead><tr><th scope="col">순위</th><th scope="col">종목 / 티커</th><th id="price-heading" scope="col" class="numeric">본장 종가</th><th scope="col" class="numeric">시가총액</th><th scope="col" class="numeric">순위 변동</th><th scope="col"><span class="sr-only">그래프 비교</span></th></tr></thead><tbody id="rows"><tr><td colspan="6" class="empty-cell">데이터를 불러오는 중입니다.</td></tr></tbody></table></div>
       <div class="table-foot"><span id="table-count">—</span><button id="more" hidden>더 보기</button><span>변동은 직전 미국 거래일 대비</span></div>
     </section>
@@ -116,11 +130,12 @@ function renderTable() {
     used.add(slot);
   }
   const query = $<HTMLInputElement>('search').value.trim().toLocaleLowerCase();
-  const filtered = rows.filter(r => `${r.company_name} ${r.prices.map(p => p.ticker).join(' ')}`.toLocaleLowerCase().includes(query));
+  const choice = $<HTMLSelectElement>('review-filter').value;
+  const filtered = rows.filter(r => matchesReview(r, choice) && `${r.company_name} ${r.prices.map(p => p.ticker).join(' ')}`.toLocaleLowerCase().includes(query));
   $('rows').innerHTML = filtered.slice(0, pageSize).map(r => `
     <tr class="${selected.has(r.instrument_id) ? 'is-selected' : ''}">
       <td class="rank">${r.rank.toString().padStart(2, '0')}</td>
-      <td><div class="company-cell"><span class="avatar" style="--company-color:${color(r.instrument_id)}">${escape(r.company_name.slice(0, 1))}</span><span><strong>${escape(r.company_name)}</strong>${r.quality ? '<span class="quality-flag">' + escape(qualityLabels[r.quality] ?? '검토 필요') + '</span>' : ''}<span class="tickers">${escape(r.ticker)} · ${r.security_type === 'CS' ? '보통주' : escape(r.security_type)}</span></span></div></td>
+      <td><div class="company-cell"><span class="avatar" style="--company-color:${color(r.instrument_id)}">${escape(r.company_name.slice(0, 1))}</span><span><strong>${escape(r.company_name)}</strong>${r.quality ? '<span class="quality-flag">' + escape(qualityLabels[r.quality] ?? '검토 필요') + (r.provider_factor ? ' · 공급처 차이 ' + Number(r.provider_factor).toLocaleString('ko-KR', {maximumFractionDigits: 2}) + '배' : '') + '</span>' : ''}${r.history_close ? '<span class="quality-flag">종가 이력 차이 · CSV $' + escape(r.history_close) + '</span>' : ''}<span class="tickers">${escape(r.ticker)} · ${r.security_type === 'CS' ? '보통주' : escape(r.security_type)}</span></span></div></td>
       <td class="numeric prices">${r.prices.map(p => `<div>${r.prices.length > 1 ? `<small>${escape(p.ticker)}</small> ` : ''}${usd.format(p.close)}${p.carried ? ` <small>${p.carried === 'quote' ? '이전 시세' : '이전 발행수'}</small>` : ''}${p.quoted_at ? ` <small>${escape(new Date(p.quoted_at).toLocaleTimeString('ko-KR', { timeZone: 'America/New_York', hour12: false }))} ET</small>` : ''}${p.quote_date && p.quote_date !== displayedDate ? ` <small>(${escape(p.quote_date)} 최종 체결)</small>` : ''}</div>`).join('')}</td>
       <td class="numeric market-cap" title="${usd.format(r.market_cap_usd)} · 발행수 ${number.format(Number(r.shares_outstanding))} · ${escape(r.shares_source)}">${cap(r.market_cap_usd)}</td><td class="numeric">${change(r)}</td>
       <td><button class="compare ${selected.has(r.instrument_id) ? 'active' : ''}" data-company="${escape(r.instrument_id)}" aria-label="${escape(r.company_name)} (${escape(r.ticker)}) 비교" aria-pressed="${selected.has(r.instrument_id)}">${selected.has(r.instrument_id) ? '✓' : '+'}</button></td>
@@ -234,8 +249,22 @@ async function loadDay(resetSelection = false) {
     }
     const coverage = result.coverage ?? (day === index.dates.at(-1) ? index.coverage : undefined);
     const dayMessages = [];
-    const flagged = rows.filter(r => r.quality && r.quality !== 'corrected' && r.quality !== 'split_consistent').length;
+    const flagged = rows.filter(r => matchesReview(r, 'review')).length;
+    const filter = $<HTMLSelectElement>('review-filter');
+    const categories = { '': '전체', review: '검토 필요', price: '종가 이력 차이', two: '공급처 차이 2배 이상', ten: '공급처 차이 10배 이상', ...qualityLabels };
+    filter.replaceChildren();
+    for (const [key, label] of Object.entries(categories)) {
+      const count = rows.filter(r => matchesReview(r,key)).length;
+      if (count) filter.add(new Option(label + ' (' + number.format(count) + ')', key));
+    }
+    filter.value = '';
+    $('review-panel').hidden = filter.length < 2;
+    $('review-note').textContent = rows.some(r => r.provider_factor)
+      ? '같은 수집 자료에서 Yahoo와 TradingView의 발행 수를 비교했습니다. 수량 단위나 반영 시점에 따라 차이가 날 수 있습니다.'
+      : '표시는 선택한 거래일의 기록을 기준으로 합니다.';
     if (flagged) dayMessages.push('검토 표시 ' + number.format(flagged) + '개 · 급변이나 자료 불일치가 감지됐으며 오류 여부는 미확정입니다.');
+    const differentCloses = rows.filter(r => r.history_close).length;
+    if (differentCloses) dayMessages.push('순위 산정에 쓴 종가와 별도 종가 CSV 값이 다른 종목은 ' + number.format(differentCloses) + '개입니다. 두 원본을 모두 보존했습니다.');
     if (result.comparison_day) dayMessages.push('순위 변동 기준일 ' + result.comparison_day + '.');
     if (rows.some(r => r.change_state === 'gap')) dayMessages.push('직전 거래일 순위가 없어 순위 변동을 계산하지 않았습니다.');
     if (coverage?.directory_eligible) {
@@ -292,6 +321,7 @@ for (const eventName of ['pointerover', 'focusin']) $('selected').addEventListen
 for (const eventName of ['pointerleave', 'focusout']) $('selected').addEventListener(eventName, () => {
   chart.dispatchAction({ type: 'downplay' });
 });
+$('review-filter').addEventListener('change', () => { pageSize = 50; renderTable(); });
 $('search').addEventListener('input', () => { pageSize = 50; renderTable(); });
 $('more').addEventListener('click', () => { pageSize += 50; renderTable(); });
 $('date').addEventListener('change', () => void loadDay());

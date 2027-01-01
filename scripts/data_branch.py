@@ -22,8 +22,12 @@ def prepare(path: Path) -> None:
     (path / ".gitignore").write_text(".lock\n.closes.lock\n.tmp-*\n", encoding="utf-8")
 
 
-def persist(path: Path) -> None:
+def persist(path: Path, expected_tree=None) -> None:
     git("add", "--all", cwd=path)
+    if (expected_tree is not None or (path / "ticker-v2").exists()) and git(
+        "write-tree", cwd=path
+    ).stdout.strip() != expected_tree:
+        raise RuntimeError("Data tree differs from the verified version")
     changed = git("diff", "--cached", "--quiet", cwd=path, check=False)
     if changed.returncode == 0:
         print("No data changes to persist")
@@ -47,5 +51,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["prepare", "persist"])
     parser.add_argument("--path", type=Path, default=Path(".marketcap-data"))
+    parser.add_argument("--expected-tree")
     args = parser.parse_args()
-    {"prepare": prepare, "persist": persist}[args.action](args.path.resolve())
+    if args.action == "prepare":
+        prepare(args.path.resolve())
+    else:
+        persist(args.path.resolve(), args.expected_tree)

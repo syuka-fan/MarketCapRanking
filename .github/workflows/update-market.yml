@@ -111,6 +111,7 @@ jobs:
             echo "decision=unchanged" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          export MARKETCAP_SEALS="$RUNNER_TEMP/collector-seals"
           export MARKETCAP_CAPTURE_DIR="$RUNNER_TEMP/closing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           args=(--data-dir .marketcap-data/ticker-v2 --allow-provisional)
           if [[ -n "$FROM_DATE" ]]; then args+=(--from "$FROM_DATE" --max-requests 800); fi
@@ -155,10 +156,18 @@ jobs:
             --capture "$RUNNER_TEMP/closing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
       - name: Check immutable prices, evidence and ranking revisions
         id: integrity
+        env:
+          DECISION: ${{ steps.collect.outputs.decision }}
         if: always() && steps.replay.outcome == 'success'
         run: |
-          python scripts/verify_integrity.py .marketcap-data/ticker-v2
-          python scripts/audit_rankings.py .marketcap-data/ticker-v2 "$RUNNER_TEMP/audit.json"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            python scripts/collection_health.py .marketcap-data/ticker-v2 "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$DECISION"
+          fi
+          git -C .marketcap-data add --all
+          echo "tree=$(git -C .marketcap-data write-tree)" >> "$GITHUB_OUTPUT"
+          MARKETCAP_SEALS="$RUNNER_TEMP/collector-seals" python scripts/verify_integrity.py .marketcap-data/ticker-v2
+          python scripts/audit_rankings.py --require-baseline .marketcap-data/ticker-v2 "$RUNNER_TEMP/audit.json"
+          echo "audit_hash=$(sha256sum "$RUNNER_TEMP/audit.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Archive ranking diagnostics
         if: always() && steps.integrity.outcome == 'success'
         uses: actions/upload-artifact@v7
@@ -166,14 +175,6 @@ jobs:
           name: ranking-audit-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/audit.json
           retention-days: 30
-      - name: Record consecutive scheduled errors and holds
-        if: always() && github.event_name == 'schedule' && steps.integrity.outcome == 'success'
-        env:
-          DECISION: ${{ steps.collect.outputs.decision }}
-        run: python scripts/collection_health.py .marketcap-data/ticker-v2 "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$DECISION"
-      - name: Preserve snapshots, pending requests and failure status
-        if: always() && github.event_name != 'push' && steps.integrity.outcome == 'success'
-        run: python scripts/data_branch.py persist
       - name: Write run summary
         id: summary
         env:
@@ -227,6 +228,8 @@ jobs:
               if audit.is_file():
                   report = json.loads(audit.read_bytes())
                   newest = report["snapshots"][-1]
+                  comparisons = [r for r in report["provider_comparisons"] if r["day"] == newest["day"]]
+                  summary.write(f"- Provider differences ≥2× {len(comparisons)} · ≥10× {sum(r['level'] >= 10 for r in comparisons)} · historical price differences {sum(map(len, report['price_reviews'].values()))}\n")
                   observed = [r for r in report["snapshots"] if r["day"] > "2026-12-31"]
                   summary.write(f"- Post-release confirmed sessions {len(observed)} / 3 minimum · latest {newest['by_type']} · blocked {newest['blocked']}\n")
                   alerts = Counter(e["reason"] for e in report["events"] if e["day"] == newest["day"])
@@ -344,7 +347,11 @@ jobs:
       - name: Export last validated data and current status
         env:
           MARKETCAP_RANK_AUDIT: ${{ runner.temp }}/audit.json
-        run: marketcap export --data-dir .marketcap-data/ticker-v2
+          MARKETCAP_AUDIT_SHA256: ${{ steps.integrity.outputs.audit_hash }}
+        id: exported
+        run: |
+          marketcap export --data-dir .marketcap-data/ticker-v2
+          echo "expected_id=$(python -c 'import json; print(json.load(open("web/public/data/index.json"))["publication_id"])')" >> "$GITHUB_OUTPUT"
       - name: Build site
         working-directory: web
         run: |
@@ -353,7 +360,7 @@ jobs:
       - name: Verify published data structure and CSVs
         id: verify
         run: |
-          python scripts/verify_site.py web/dist/data
+          python scripts/verify_site.py web/dist/data --publication-id "${{ steps.exported.outputs.expected_id }}"
           python - <<'PY'
           import json, os
           from pathlib import Path
@@ -363,6 +370,9 @@ jobs:
               output.write(f"ranking_date={data['dates'][-1]}\n")
               output.write(f"publication_id={data['publication_id']}\n")
           PY
+      - name: Preserve only the verified data tree
+        if: success() && github.event_name != 'push'
+        run: python scripts/data_branch.py persist --expected-tree "${{ steps.integrity.outputs.tree }}"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: web/dist
@@ -393,7 +403,7 @@ jobs:
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
           PUBLICATION_ID: ${{ needs.collect.outputs.publication_id }}
-        run: python scripts/verify_site.py "${PAGE_URL%/}/data" --publication-id "$PUBLICATION_ID" --wait-seconds 900
+        run: python scripts/verify_site.py "${PAGE_URL%/}/data" --publication-id "$PUBLICATION_ID" --wait-seconds 900 --rotation "$GITHUB_RUN_NUMBER"
 
   result:
     if: always() && needs.collect.result != 'skipped'

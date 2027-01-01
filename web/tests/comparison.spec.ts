@@ -135,3 +135,20 @@ test('review flags distinguish missing sessions and price-only days', async ({pa
   await expect(page.locator('body')).toContainText('순위 미확정 1거래일');
   await expect(page.locator('body')).toContainText('종가만 보관한 날은 1일');
 });
+
+test('provider comparison filters retain published ranks and work with search', async ({ page }) => {
+  const fixture = createMarketFixture(26, 5);
+  const rows = fixture.days[fixture.index.dates.at(-1)!].rows;
+  Object.assign(rows[3], { quality: 'provider_conflict', provider_factor: '11.3' });
+  Object.assign(rows[4], { quality: 'timing_mismatch', provider_factor: '2.7' });
+  await mockMarket(page, fixture);
+  await page.goto('/');
+  await page.locator('#review-filter').selectOption('ten');
+  await expect(page.locator('#rows tr')).toHaveCount(1);
+  await expect(page.locator('#rows .rank')).toHaveText('04');
+  await expect(page.locator('#rows')).toContainText('11.3배');
+  await page.locator('#review-filter').selectOption('two');
+  await expect(page.locator('#rows tr')).toHaveCount(2);
+  await page.locator('#search').fill(rows[4].ticker);
+  await expect(page.locator('#rows tr')).toHaveCount(1);
+});

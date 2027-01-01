@@ -74,11 +74,95 @@ def wait_for_index(location, publication_id, wait_seconds, attempts=None):
         time.sleep(min(15, max(0, deadline - time.monotonic())))
 
 
+def verify_manifest(index, read, location, remote, rotation, hashes):
+    # Keep this module stdlib-only for the isolated Pages runner.
+    raw = read("manifest.json")
+    manifest = json.loads(raw)
+    entries = manifest["files"]
+    assert manifest["version"] == index["manifest_version"] == 1
+    expected = {f"days/{d}.json" for d in index["dates"]}
+    histories = {i["history_file"]: i["id"] for i in index["instruments"]}
+    assert len(histories) == len(index["instruments"]) == len(set(histories.values()))
+    expected.update("instruments/" + name for name in histories)
+    expected.update(["latest-prices.csv", "latest-rankings.csv"])
+    if index.get("confirmed_file"):
+        expected.add("confirmed-rankings.csv")
+    if index.get("price_dates"):
+        expected.add("close-history.csv")
+    assert set(entries) == expected, "Missing or unexpected manifest entries"
+    for name in expected:
+        assert ".." not in name and name.count("/") <= 1 and "\\" not in name
+    summary = {k: v for k, v in index.items() if k != "publication_id"}
+    canonical = json.dumps(
+        summary, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    assert hashlib.sha256(canonical).hexdigest() == index["publication_id"], "Wrong index identity"
+    if remote:
+        # New sessions touch nearly every instrument. Rotate across the deployed
+        # set while checking every file locally before any upload.
+        names = sorted(n for n in entries if n.startswith(("days/", "instruments/")))
+        if rotation is not None and names:
+            for offset in range(min(32, len(names))):
+                name = names[(rotation * 32 + offset) % len(names)]
+                hashes[name] = entries[name]["sha256"]
+                content = read(name).encode()
+                assert (
+                    len(content) == entries[name]["size"]
+                    and hashlib.sha256(content).hexdigest() == entries[name]["sha256"]
+                ), f"Modified remote file {name}"
+        return
+    root = Path(location)
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    assert actual == expected | {"index.json", "manifest.json"}, "Unexpected published files"
+    for name, meta in entries.items():
+        path = root / name
+        assert not path.is_symlink() and path.stat().st_size == meta["size"], f"Wrong length {name}"
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == meta["sha256"], f"Modified {name}"
+    # Reconcile the two projections without keeping all daily documents in RAM.
+    points = {}
+    for day in index["closed_dates"]:
+        document = json.loads((root / "days" / f"{day}.json").read_bytes())
+        assert document["date"] == day and document["is_final_close"]
+        previous = None
+        seen = set()
+        for i, row in enumerate(document["rows"], 1):
+            amount = Decimal(str(row["market_cap_usd"]))
+            assert amount > 0 and (previous is None or amount <= previous)
+            if previous != amount:
+                rank = i
+            assert rank == row["rank"]
+            previous = amount
+            ticker = row["ticker"]
+            assert ticker not in seen
+            seen.add(ticker)
+            (price,) = row["prices"]
+            assert price["ticker"] == ticker and price["close"] > 0
+            calc = (Decimal(str(price["close"])) * Decimal(row["shares_outstanding"])).quantize(
+                Decimal(".01"), rounding=ROUND_HALF_UP
+            )
+            assert abs(calc - amount) <= Decimal(".01")
+            key = (row["instrument_id"], day)
+            assert key not in points
+            points[key] = (rank, row["market_cap_usd"], ticker, price["close"])
+    for name, instrument in histories.items():
+        history = json.loads((root / "instruments" / name).read_bytes())
+        for day, row in history.items():
+            (price,) = row["prices"]
+            assert points.pop((instrument, day), None) == (
+                row["rank"],
+                row["market_cap_usd"],
+                price["ticker"],
+                price["close"],
+            ), f"Inconsistent chart {name} {day}"
+    assert not points, "Missing chart points"
+
+
 def verify(
     location: str,
     publication_id: str | None = None,
     wait_seconds: int = 0,
     attempts: int | None = None,
+    rotation: int | None = None,
 ) -> dict:
     if publication_id is not None and not publication_id.strip():
         raise ValueError("Expected publication ID is empty")
@@ -224,6 +308,11 @@ def verify(
             assert row["currency"] == "USD" and row["source"] == "yahoo"
             assert math.isfinite(float(row["close"])) and float(row["close"]) > 0
             closing_rows += 1
+    if index.get("manifest_version") or "manifest.json" in hashes:
+        assert hashes.get("manifest.json"), "No manifest digest"
+        verify_manifest(index, read, location, remote, rotation, hashes)
+    elif publication_id or (not remote and (Path(location) / "manifest.json").exists()):
+        raise AssertionError("Missing release manifest")
     return {
         "state": "ok",
         "latest_date": dates[-1],
@@ -250,6 +339,7 @@ if __name__ == "__main__":
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wait-seconds", type=int)
     timing.add_argument("--attempts", type=int, help="Legacy publication polling count")
+    parser.add_argument("--rotation", type=int)
     args = parser.parse_args()
     if args.attempts is not None and args.attempts < 1:
         parser.error("--attempts must be positive")
@@ -259,7 +349,7 @@ if __name__ == "__main__":
     if wait < 0:
         parser.error("--wait-seconds must be nonnegative")
     try:
-        result = verify(args.location, args.publication_id, wait, args.attempts)
+        result = verify(args.location, args.publication_id, wait, args.attempts, args.rotation)
     except PublicationTimeout as exc:
         write_live_status("publication confirmation timed out")
         raise SystemExit(str(exc)) from None
