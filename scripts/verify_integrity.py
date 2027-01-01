@@ -10,13 +10,13 @@ from pathlib import Path
 
 from restore_held_prices import original_capture
 
-from marketcap.capture import verify_archive
+from marketcap.capture import read_capture, verify_archive
 from marketcap.continuity import compare_ranking, complete_evidence
 from marketcap.historical import historical_rows, indexed
 from marketcap.models import DataError, Settings
 from marketcap.price_integrity import verify_document
-from marketcap.ranking import rank_instruments
 from marketcap.session_recovery import replay_session
+from marketcap.share_integrity import validate_snapshot
 from marketcap.storage import Store, json_bytes
 
 
@@ -48,23 +48,58 @@ def check_revision(store, day, old, settings):
         rows.keys() == prices.keys() and complete_evidence(set(rows), coverage),
         "Incomplete ranking evidence",
     )
-    require(
-        rank_instruments([dict(r) for r in rows.values()]) == snapshot["rankings"],
-        "Invalid ranking order",
-    )
+    if old:
+        for t, price in indexed(old["prices"]).items():
+            require(
+                t in prices and Decimal(prices[t]["close"]) == Decimal(price["close"]),
+                f"{day}: changed price {t}",
+            )
+    validate_snapshot(snapshot, old)
     dates = store.dates()
     idx = dates.index(day)
     if idx:
         result = compare_ranking(store.load(dates[idx - 1]), set(rows), coverage, settings)
         require(not result["held"], f"{day}: unsafe continuity")
     if not old:
+        if any((store.root / "price-evidence" / str(day) / "session").glob("*.json")):
+            require(coverage.get("session_recovery"), "Missing recovery provenance")
         if proof := coverage.get("session_recovery"):
             require(0 < idx < len(dates) - 1, "Missing adjacent rankings")
             bundle = read_proof(store.root, day, "session", proof["capture"])
+            digest = proof["manifest_sha256"]
+            require(
+                len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+                "Invalid recovery manifest",
+            )
+            if "legacy_report" in proof:
+                report = read_proof(store.root, day, "legacy-report", proof["legacy_report"])
+                require(
+                    "legacy_unverified" in bundle
+                    and hashlib.sha256(
+                        json_bytes({"report": report, "capture": bundle})
+                    ).hexdigest()
+                    == digest,
+                    "Wrong legacy manifest",
+                )
+            else:
+                archive = store.root / "share-evidence" / str(day) / digest
+                require(
+                    (archive / "manifest.json").is_file()
+                    and verify_archive(archive) == "review_required",
+                    "Missing or conflicting recovery manifest",
+                )
+                original, key = read_capture(archive, str(day))
+                require(key == digest and original == bundle, "Manifest and session input differ")
             document = json.loads((store.root / "closing-prices" / f"{day}.json").read_text())
             verify_document(store.root, document)
             confirmed = indexed(document["prices"])
             require(document["trade_date"] == str(day), "Mismatched restored trade date")
+            restored = json.loads((store.root / "bundles" / f"{day}.json").read_bytes())
+            expected = {
+                **bundle["closing_prices"],
+                "prices": [confirmed[r["ticker"]] for r in bundle["closing_prices"]["prices"]],
+            }
+            require(restored == {**bundle, "closing_prices": expected}, "Restored bundle differs")
             replay, _ = replay_session(
                 day,
                 bundle,
@@ -83,13 +118,23 @@ def check_revision(store, day, old, settings):
     old_rows = indexed(old["rankings"])
     old_prices = indexed(old["prices"])
     recovery = coverage.get("recovery")
+    require(
+        coverage.get("session_recovery") == old["coverage"].get("session_recovery"),
+        "Changed session recovery evidence",
+    )
+    securities = indexed(snapshot["securities"])
+    old_securities = indexed(old["securities"])
     for t in old_rows:
-        if t not in rows:
-            require(not recovery, f"{day}: recovery dropped {t}")
-            continue
         require(
-            Decimal(old_prices[t]["close"]) == Decimal(prices[t]["close"]),
-            f"{day}: changed price {t}",
+            t in rows
+            and all(
+                old_rows[t][key] == rows[t][key]
+                for key in ("issuer_id", "instrument_id", "security_type")
+            )
+            and old_securities[t]["exchange"] == securities[t]["exchange"]
+            and Decimal(old_rows[t]["shares_outstanding"])
+            == Decimal(rows[t]["shares_outstanding"]),
+            f"{day}: changed identity or shares {t}",
         )
         if recovery:
             require(
@@ -139,6 +184,28 @@ def verify_changes(root, allow_restore=False):
     files = set(git("diff", "--name-only", "HEAD", "--", root.name).splitlines())
     files.update(git("ls-files", "--others", "--exclude-standard", "--", root.name).splitlines())
     tracked = set(git("ls-tree", "-r", "--name-only", "HEAD", "--", root.name).splitlines())
+    require(not any((root / "recovery").glob("*.pending.json")), "Unfinished session recovery")
+    holds_path = f"{root.name}/holds.json"
+    old_holds = json.loads(git("show", "HEAD:" + holds_path)) if holds_path in tracked else {}
+    for label, hold in store.load_holds().items():
+        if (
+            hold.get("withhold_existing")
+            and not old_holds.get(label, {}).get("withhold_existing")
+            and f"{root.name}/snapshots/{label}/current.json" in tracked
+        ):
+            previous = [d for d in store.dates() if str(d) < label]
+            pos = store.load(date.fromisoformat(label))
+            ranked = set(indexed(pos["rankings"]))
+            require(
+                not complete_evidence(ranked, pos.get("coverage"))
+                or (
+                    previous
+                    and compare_ranking(
+                        store.load(previous[-1]), ranked, pos["coverage"], settings
+                    )["held"]
+                ),
+                f"{label}: cannot hide a valid confirmed ranking",
+            )
     archives = set()
     for name in sorted(files):
         rel = Path(name).relative_to(root.name)
@@ -202,8 +269,8 @@ def verify_changes(root, allow_restore=False):
                 json_bytes({k: v for k, v in new.items() if k != "collected_at"})
             ).hexdigest()
             require(digest == revision, "Snapshot content does not match revision")
-            if day in store.dates():
-                check_revision(store, day, old, settings)
+            require(day in store.dates(), f"{day}: changed a hidden ranking")
+            check_revision(store, day, old, settings)
     print("Validated changed records", len(files))
 
 

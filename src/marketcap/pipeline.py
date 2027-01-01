@@ -20,6 +20,7 @@ from marketcap.models import DataError, Security, Settings, positive
 from marketcap.price_integrity import IncompleteRefresh, RankingConflict
 from marketcap.providers import Provider
 from marketcap.ranking import rank_instruments
+from marketcap.share_integrity import validate_snapshot
 from marketcap.storage import Store, atomic_json
 
 METHOD = "ticker_price_x_ticker_shares_outstanding_v2"
@@ -178,7 +179,7 @@ def collect_day(
         raw["details"][representative.ticker] = detail
         if (index + 1) % 100 == 0:
             print(f"{label}: validated {index + 1}/{len(groups)} instruments", flush=True)
-    return {
+    snapshot = {
         "schema_version": 2,
         "trade_date": label,
         "collected_at": now.isoformat(),
@@ -190,7 +191,10 @@ def collect_day(
         "securities": [asdict(s) for s in securities],
         "prices": prices,
         "rankings": rank_instruments(company_rows),
-    }, raw
+    }
+    if provider.name == "yahoo":
+        validate_snapshot(snapshot)
+    return snapshot, raw
 
 
 def run(
@@ -295,6 +299,8 @@ def run(
                         )
                 except IncompleteRefresh as exc:
                     status.setdefault("preserved_refreshes", {})[str(day)] = str(exc)
+                    if str(day) in holds:
+                        status.setdefault("held_dates", []).append(str(day))
                     continue
                 except RankingConflict as exc:
                     if not follow_up:

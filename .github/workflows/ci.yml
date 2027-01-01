@@ -1,8 +1,9 @@
 name: Validate
 
 on:
+  workflow_call:
   push:
-    branches: [main]
+    branches-ignore: [main, data]
   pull_request:
 
 permissions:

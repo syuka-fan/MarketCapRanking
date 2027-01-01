@@ -8,7 +8,13 @@ from pathlib import Path
 
 from marketcap.capture import preserve_capture, verify_archive
 from marketcap.models import DataError, Settings
-from marketcap.session_recovery import gaps, recover_session
+from marketcap.session_recovery import (
+    finish_commit,
+    gaps,
+    pending_commit,
+    recover_session,
+    recovery_lock,
+)
 from marketcap.storage import Store
 
 
@@ -21,7 +27,7 @@ def inspect_gap(store, day):
     candidates = [p.parent for p, s in zip(archives, states, strict=True) if s == "review_required"]
     if day in store.load_holds() or store.has_snapshot(date.fromisoformat(day)):
         status = "held"
-    elif (root / "bundles" / f"{day}.json").exists():
+    elif (root / "bundles" / f"{day}.json").exists() and not pending_commit(root, day).exists():
         status = "existing_bundle"
     elif "conflict" in states:
         status = "conflict"
@@ -44,6 +50,10 @@ def inspect_gap(store, day):
 
 def recover_all(root, settings, apply=False):
     store = Store(root)
+    if apply:
+        with recovery_lock(root):
+            for marker in (root / "recovery").glob("*.pending.json"):
+                finish_commit(store, date.fromisoformat(marker.name.removesuffix(".pending.json")))
     results = []
     for day in gaps(store):
         result, candidates = inspect_gap(store, day)

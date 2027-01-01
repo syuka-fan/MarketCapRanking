@@ -74,7 +74,8 @@ def archive_capture(root, day, universe, closes=None):
 
 
 def read_capture(directory, day):
-    manifest = json.loads((directory / "manifest.json").read_text())
+    raw_manifest = (directory / "manifest.json").read_bytes()
+    manifest = json.loads(raw_manifest)
     if manifest["trade_date"] != day or manifest["source"] != "yahoo":
         raise DataError("Wrong recovery date or provider")
 
@@ -89,7 +90,7 @@ def read_capture(directory, day):
     if bundle["trade_date"] != day or closes["trade_date"] != day or closes.get("price_conflicts"):
         raise DataError("Conflicting recovery evidence")
     bundle["closing_prices"] = closes
-    return bundle, hashlib.sha256(json_bytes(manifest)).hexdigest()
+    return bundle, hashlib.sha256(raw_manifest).hexdigest()
 
 
 def verify_archive(directory):
@@ -150,9 +151,6 @@ def preserve_capture(root, source):
     parent = root / "share-evidence" / day
     parent.mkdir(parents=True, exist_ok=True)
     destination = parent / hashlib.sha256(raw).hexdigest()
-    if destination.exists():
-        verify_archive(destination)
-        return destination
     with TemporaryDirectory(dir=parent) as temp:
         stage = Path(temp) / day / destination.name
         stage.mkdir(parents=True)
@@ -161,5 +159,8 @@ def preserve_capture(root, source):
         if manifest.exists():
             shutil.copyfile(source / "closes.json", stage / "closes.json")
         verify_archive(stage)
-        stage.rename(destination)
+        if destination.exists():
+            verify_archive(destination)
+        else:
+            stage.rename(destination)
     return destination

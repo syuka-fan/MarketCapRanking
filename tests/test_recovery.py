@@ -125,8 +125,14 @@ def test_arca_recovery_uses_archived_amex_prefix(tmp_path, settings, now):
         "d": ["VOO", "fund", "etf", 100, "USD", "NYSE"],
     }
     archive(tmp_path, DAY, data)
-    replay(tmp_path, DAY, settings, now, True)
-    assert "VOO" in Store(tmp_path).load(DAY)["coverage"]["unquoted_tickers"]
+    report = replay(tmp_path, DAY, settings, now, True)
+    assert str(DAY) in report["preserved_refreshes"]
+    assert "VOO" in Store(tmp_path).load(DAY)["coverage"]["supplemented_tickers"]
+    # Check rejection independently from the protected published revision.
+    fresh = tmp_path / "fresh"
+    archive(fresh, DAY, data)
+    replay(fresh, DAY, settings, now)
+    assert "VOO" in Store(fresh).load(DAY)["coverage"]["unquoted_tickers"]
 
 
 @pytest.mark.parametrize("first_close_missing", [False, True])

@@ -25,13 +25,20 @@ from curl_cffi.requests.exceptions import ConnectionError, SSLError, Timeout
 from yfinance.config import YfConfig
 from yfinance.data import YfData
 
-from marketcap.calendar import NEW_YORK, latest_completed, regular_session_open, sessions
+from marketcap.calendar import (
+    NEW_YORK,
+    latest_completed,
+    previous_session,
+    regular_session_open,
+    sessions,
+)
 from marketcap.continuity import RankingHeld, check_candidate
 from marketcap.daily_history import EXCHANGES, archived_batch_issues, normalize_batch
 from marketcap.instrument_validation import corroborated_american_listing, corroborated_etf
 from marketcap.models import DataError, Settings, positive
 from marketcap.price_integrity import IncompleteRefresh, RankingConflict, reconcile_ranking
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
+from marketcap.share_integrity import action_evidence, share_change
 from marketcap.storage import Store, atomic_json
 
 METHOD = "ticker_price_x_ticker_shares_outstanding_v2"
@@ -1049,6 +1056,62 @@ class YahooProvider:
             self.coverage["unquoted_tickers"] = sorted(missing - recovered.keys())
             quoted += len(recovered)
             self.coverage["quoted_eligible"] = quoted
+        target = date.fromisoformat(day)
+        previous = store.load(target) if store.has_snapshot(target) else None
+        earlier = [d for d in store.dates() if d < target]
+        if earlier:
+            existing = {row["ticker"] for row in previous["rankings"]} if previous else set()
+            adjacent = previous_session(target) == earlier[-1]
+            observations = {q["symbol"]: q for q in bundle["quotes"]}
+            changes = {}
+            baseline = store.load(earlier[-1])
+            previous_prices = {r["ticker"]: r["close"] for r in baseline["prices"]}
+            for old in baseline["rankings"]:
+                t = old["ticker"]
+                if (
+                    t in existing
+                    or t not in validated
+                    or old["security_type"] != listings[t]["security_type"]
+                ):
+                    continue
+                current = validated[t]
+                observed = observations.get(t, {})
+                direct = None
+                if (
+                    EXCHANGES.get(observed.get("exchange")) == listings[t]["exchange"]
+                    and observed.get("currency") == "USD"
+                    and observed.get("quoteType")
+                    == ("ETF" if old["security_type"] == "ETF" else "EQUITY")
+                    and same_capture_session(
+                        observed.get("shares_captured_at", bundle["captured_at"]), captured
+                    )
+                ):
+                    direct = observed.get("sharesOutstanding")
+                change = share_change(
+                    old,
+                    current["sharesOutstanding"],
+                    current["shares_source"],
+                    direct,
+                    adjacent=adjacent,
+                    corporate_action=action_evidence(
+                        observed.get("corporateActions"),
+                        earlier[-1],
+                        target,
+                        old["shares_outstanding"],
+                        current["sharesOutstanding"],
+                        previous_prices[t],
+                        current["regularMarketPrice"],
+                    ),
+                )
+                if change:
+                    changes[t] = change
+                    if change["blocked"]:
+                        del validated[t]
+                        excluded.append(
+                            {"ticker": t, "reason": f"{t}: unverified shares outstanding change"}
+                        )
+            if changes:
+                self.coverage["share_changes"] = changes
         self.coverage["excluded_quotes"] = excluded
         self.coverage["rankable_tickers"] = len(validated)
         self.coverage["by_type"] = coverage_by_type(listings, validated, self.settings)
@@ -1103,8 +1166,6 @@ class YahooProvider:
             self.coverage["later_closes"] = sorted(later)
             for ticker in later:
                 self.coverage.get("history_errors", {}).pop(ticker, None)
-        target = date.fromisoformat(day)
-        previous = store.load(target) if store.has_snapshot(target) else None
         if previous is not None:
             reconcile_ranking(previous, validated, conflicts, self.coverage)
             if conflicts:
@@ -1129,14 +1190,42 @@ class YahooProvider:
             )
             error = RankingConflict if follow_up else DataError
             raise error(f"{day}: incomplete market coverage: {detail}")
-        if self.force_live_day == day and previous is not None and day not in store.load_holds():
-            lost = {row["ticker"] for row in previous["rankings"]} - validated.keys()
-            if lost:
+        if previous is not None and target in store.dates():
+            old_rows = {row["ticker"]: row for row in previous["rankings"]}
+            old_securities = {row["ticker"]: row for row in previous["securities"]}
+            lost = sorted(old_rows.keys() - validated.keys())
+            changes = {}
+            for ticker in sorted(old_rows.keys() & validated.keys()):
+                old, new = old_rows[ticker], validated[ticker]
+                if (
+                    positive(old["shares_outstanding"], "prior shares")
+                    != positive(new["sharesOutstanding"], "new shares")
+                    or old["security_type"] != listings[ticker]["security_type"]
+                    or old_securities[ticker]["exchange"] != listings[ticker]["exchange"]
+                ):
+                    changes[ticker] = {
+                        "old": old["shares_outstanding"],
+                        "new": str(new["sharesOutstanding"]),
+                        "prior_source": old["shares_source"],
+                        "source": new["shares_source"],
+                        "shares_captured_at": new["shares_captured_at"],
+                    }
+            if lost or changes:
+                atomic_json(
+                    self.root / "inspection" / "share-conflicts" / f"{day}.json",
+                    {
+                        "trade_date": day,
+                        "captured_at": bundle["captured_at"],
+                        "missing": lost,
+                        "changes": changes,
+                    },
+                )
                 # check_candidate recorded the attempt. Keep the active coverage and
                 # bundle paired with the published revision. The runner seals the retry.
                 atomic_json(self.root / "coverage" / f"{day}.json", previous["coverage"])
                 raise IncompleteRefresh(
-                    f"{day}: retained confirmed ranking, missing {len(lost)} tickers"
+                    f"{day}: retained confirmed ranking, missing {len(lost)} tickers, "
+                    f"{len(changes)} changed share counts or listings"
                 )
         selected = validated
         if not selected:
