@@ -457,3 +457,23 @@ def test_repeated_short_scan_uses_only_complete_partitions(tmp_path, settings, m
     result = provider.fetch_universe(require_closed=True)
     assert calls == [(0, None), (1, None)] * 2 + [(0, "NYQ"), (0, None)]
     assert [q["symbol"] for q in result["quotes"]] == ["BETA"]
+
+
+def test_same_day_retry_cannot_lose_confirmed_tickers(tmp_path, settings, now, monkeypatch):
+    settings = replace(settings, minimum_closing_quote_coverage=0.6)
+    original = bundle()
+    provider = YahooProvider(settings, tmp_path)
+    monkeypatch.setattr(provider, "fetch_bundle", lambda day: original)
+    run(provider, settings, tmp_path, now=now)
+    day = date.fromisoformat(original["trade_date"])
+    store = Store(tmp_path)
+    before = store.load(day)
+    retry = bundle()
+    retry["quotes"][0]["sharesOutstanding"] = None
+    monkeypatch.setattr(provider, "fetch_bundle", lambda day: retry)
+    report = run(provider, settings, tmp_path, now=now)
+    assert report["state"] == "unchanged"
+    assert str(day) in report["preserved_refreshes"]
+    assert store.load(day) == before
+    assert json.loads((tmp_path / f"bundles/{day}.json").read_bytes()) == original
+    assert json.loads((tmp_path / f"coverage/{day}.json").read_bytes()) == before["coverage"]

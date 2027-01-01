@@ -30,7 +30,7 @@ from marketcap.continuity import RankingHeld, check_candidate
 from marketcap.daily_history import EXCHANGES, archived_batch_issues, normalize_batch
 from marketcap.instrument_validation import corroborated_american_listing, corroborated_etf
 from marketcap.models import DataError, Settings, positive
-from marketcap.price_integrity import RankingConflict, reconcile_ranking
+from marketcap.price_integrity import IncompleteRefresh, RankingConflict, reconcile_ranking
 from marketcap.providers.supplements import etf_units, fetch_supplements, kis_rows, stock_units
 from marketcap.storage import Store, atomic_json
 
@@ -1104,8 +1104,9 @@ class YahooProvider:
             for ticker in later:
                 self.coverage.get("history_errors", {}).pop(ticker, None)
         target = date.fromisoformat(day)
-        if store.has_snapshot(target):
-            reconcile_ranking(store.load(target), validated, conflicts, self.coverage)
+        previous = store.load(target) if store.has_snapshot(target) else None
+        if previous is not None:
+            reconcile_ranking(previous, validated, conflicts, self.coverage)
             if conflicts:
                 atomic_json(
                     self.root / "inspection" / "ranking-conflicts" / f"{day}.json",
@@ -1128,6 +1129,15 @@ class YahooProvider:
             )
             error = RankingConflict if follow_up else DataError
             raise error(f"{day}: incomplete market coverage: {detail}")
+        if self.force_live_day == day and previous is not None and day not in store.load_holds():
+            lost = {row["ticker"] for row in previous["rankings"]} - validated.keys()
+            if lost:
+                # check_candidate recorded the attempt. Keep the active coverage and
+                # bundle paired with the published revision. The runner seals the retry.
+                atomic_json(self.root / "coverage" / f"{day}.json", previous["coverage"])
+                raise IncompleteRefresh(
+                    f"{day}: retained confirmed ranking, missing {len(lost)} tickers"
+                )
         selected = validated
         if not selected:
             raise DataError("No eligible common stocks in Yahoo's listing coverage")

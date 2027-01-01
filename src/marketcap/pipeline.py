@@ -17,7 +17,7 @@ from marketcap.continuity import (
 )
 from marketcap.identity import identify
 from marketcap.models import DataError, Security, Settings, positive
-from marketcap.price_integrity import RankingConflict
+from marketcap.price_integrity import IncompleteRefresh, RankingConflict
 from marketcap.providers import Provider
 from marketcap.ranking import rank_instruments
 from marketcap.storage import Store, atomic_json
@@ -293,6 +293,9 @@ def run(
                             snapshot.get("coverage"),
                             settings,
                         )
+                except IncompleteRefresh as exc:
+                    status.setdefault("preserved_refreshes", {})[str(day)] = str(exc)
+                    continue
                 except RankingConflict as exc:
                     if not follow_up:
                         raise

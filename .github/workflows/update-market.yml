@@ -199,6 +199,8 @@ jobs:
                       continue
                   status = json.loads(path.read_text())
                   if filename == 'status.json':
+                      for reason in status.get('preserved_refreshes', {}).values():
+                          summary.write(f"- {reason}\n")
                       for day, reason in status.get('deferred_recoveries', {}).items():
                           print(f"::warning::Historical recovery deferred for {day}")
                           summary.write(f"- Deferred recovery {day} — `{reason}`\n")

@@ -17,6 +17,10 @@ class RankingConflict(DataError):
     """A candidate disagrees with a saved ranking, before publication."""
 
 
+class IncompleteRefresh(RankingConflict):
+    """A new capture would drop previously confirmed rows for the same session."""
+
+
 def same_close(prior, observed):
     """Accept only exact decimals or a reproducible Yahoo binary32 representation."""
     old = positive(prior, "stored close")
