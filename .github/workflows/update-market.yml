@@ -6,6 +6,8 @@ on:
   schedule:
     - cron: '0,20 9 * * 2-6'
       timezone: Asia/Seoul
+    - cron: '10 19 * * 2-6'
+      timezone: Asia/Seoul
   workflow_dispatch:
     inputs:
       from_date:
@@ -31,9 +33,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  retry_check:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.status.outputs.needed }}
+    steps:
+      - id: status
+        if: github.event.schedule == '10 19 * * 2-6'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # At 19:10 Seoul the previous US calendar day has closed.
+          # If the status is unavailable, let the collector check the NYSE calendar.
+          target=$(TZ=America/New_York date -d yesterday +%F)
+          needed=true
+          if gh api "repos/$GITHUB_REPOSITORY/contents/ticker-v2/status.json?ref=data" \
+            -H 'Accept: application/vnd.github.raw+json' | \
+            jq -e --arg day "$target" '.latest_trade_date == $day and
+              (.state == "ok" or .state == "unchanged")' >/dev/null; then
+            needed=false
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
   collect:
+    needs: retry_check
     # Scheduled workflows use the default branch; restrict manual publication too.
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >-
+      ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && needs.retry_check.outputs.needed != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     permissions:
@@ -107,10 +133,16 @@ jobs:
           name: closing-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/closing-${{ github.run_id }}-${{ github.run_attempt }}/*.json
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 90
+      - name: Preserve closing evidence and replay verified gaps
+        id: replay
+        if: always() && steps.prepare.outcome == 'success'
+        run: |
+          python scripts/recover_missing_sessions.py .marketcap-data/ticker-v2 --apply \
+            --capture "$RUNNER_TEMP/closing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
       - name: Check immutable prices, evidence and ranking revisions
         id: integrity
-        if: always() && steps.prepare.outcome == 'success'
+        if: always() && steps.replay.outcome == 'success'
         run: python scripts/verify_integrity.py .marketcap-data/ticker-v2
       - name: Record consecutive scheduled errors and holds
         if: always() && github.event_name == 'schedule' && steps.integrity.outcome == 'success'

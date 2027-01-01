@@ -4,8 +4,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
+from datetime import date, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from marketcap.calendar import latest_completed, regular_session_open
 from marketcap.models import DataError
 from marketcap.price_integrity import verify_document
 from marketcap.storage import atomic_json, json_bytes
@@ -86,3 +90,76 @@ def read_capture(directory, day):
         raise DataError("Conflicting recovery evidence")
     bundle["closing_prices"] = closes
     return bundle, hashlib.sha256(json_bytes(manifest)).hexdigest()
+
+
+def verify_archive(directory):
+    """The directory name seals the manifest, including the session and file set."""
+    day = directory.parent.name
+    raw = (directory / "manifest.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != directory.name:
+        raise DataError("Damaged share manifest")
+    manifest = json.loads(raw)
+    files = manifest["files"]
+    if (
+        manifest["trade_date"] != day
+        or manifest["source"] != "yahoo"
+        or set(files) not in ({"universe.json"}, {"universe.json", "closes.json"})
+        or {p.name for p in directory.iterdir()} != set(files) | {"manifest.json"}
+    ):
+        raise DataError("Inconsistent share archive")
+    for name, digest in files.items():
+        if hashlib.sha256((directory / name).read_bytes()).hexdigest() != digest:
+            raise DataError(f"Damaged share archive {name}")
+    bundle = json.loads((directory / "universe.json").read_bytes())
+    stamp = datetime.fromisoformat(bundle["captured_at"])
+    if (
+        bundle["trade_date"] != day
+        or stamp.tzinfo is None
+        or str(latest_completed(stamp)) != day
+        or regular_session_open(stamp)
+    ):
+        raise DataError("Wrong share capture session")
+    if "closes.json" not in files:
+        return "missing_prices"
+    closes = json.loads((directory / "closes.json").read_bytes())
+    if closes["trade_date"] != day or closes["universe_captured_at"] != bundle["captured_at"]:
+        raise DataError("Mismatched share and price captures")
+    return "conflict" if closes.get("price_conflicts") else "review_required"
+
+
+def preserve_capture(root, source):
+    """Keep the collector's sanitized inputs even if ranking failed."""
+    path = source / "universe.json"
+    if not path.exists():
+        if (source / "manifest.json").exists() or (source / "closes.json").exists():
+            raise DataError("Missing share capture")
+        return
+    day = date.fromisoformat(json.loads(path.read_bytes())["trade_date"]).isoformat()
+    manifest = source / "manifest.json"
+    if manifest.exists():
+        raw = manifest.read_bytes()
+    else:
+        # A stopped collector may have written prices without sealing them.
+        raw = json_bytes(
+            {
+                "trade_date": day,
+                "source": "yahoo",
+                "files": {"universe.json": hashlib.sha256(path.read_bytes()).hexdigest()},
+            }
+        )
+    parent = root / "share-evidence" / day
+    parent.mkdir(parents=True, exist_ok=True)
+    destination = parent / hashlib.sha256(raw).hexdigest()
+    if destination.exists():
+        verify_archive(destination)
+        return destination
+    with TemporaryDirectory(dir=parent) as temp:
+        stage = Path(temp) / day / destination.name
+        stage.mkdir(parents=True)
+        (stage / "manifest.json").write_bytes(raw)
+        shutil.copyfile(path, stage / "universe.json")
+        if manifest.exists():
+            shutil.copyfile(source / "closes.json", stage / "closes.json")
+        verify_archive(stage)
+        stage.rename(destination)
+    return destination

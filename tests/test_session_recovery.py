@@ -171,3 +171,60 @@ def test_legacy_replays_only_matching_directory_and_prices(captured, settings):
     atomic_json(status, report)
     with pytest.raises(DataError, match="Inconsistent legacy"):
         recover_session(root, source, DAY, settings, legacy=True)
+
+
+def test_automatic_replay_and_immutable_capture(captured, settings, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path("scripts").resolve()))
+    from recover_missing_sessions import recover_all
+
+    from marketcap.capture import preserve_capture
+
+    root, dest = captured
+    assert recover_all(root, settings)[0]["status"] == "missing_share_capture"
+    saved = preserve_capture(root, dest)
+    assert preserve_capture(root, dest) == saved
+    assert recover_all(root, settings)[0]["status"] == "eligible"
+    assert not Store(root).has_snapshot(DAY)
+    assert recover_all(root, settings, True)[0]["status"] == "recovered"
+    assert recover_all(root, settings, True) == []
+    (saved / "universe.json").write_text("{}")
+    with pytest.raises(DataError, match="Damaged"):
+        preserve_capture(root, dest)
+
+
+def test_preserve_incomplete_and_ambiguous_captures(captured, settings, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path("scripts").resolve()))
+    from recover_missing_sessions import recover_all
+
+    from marketcap.capture import preserve_capture
+
+    root, dest = captured
+    manifest = dest / "manifest.json"
+    original = json.loads(manifest.read_bytes())
+    manifest.unlink()
+    saved = preserve_capture(root, dest)
+    assert not (saved / "closes.json").exists()
+    assert recover_all(root, settings, True)[0]["status"] == "missing_prices"
+    for run in ("1", "2"):
+        atomic_json(manifest, {**original, "run_id": run})
+        preserve_capture(root, dest)
+    assert recover_all(root, settings, True)[0]["status"] == "multiple_captures"
+    assert not Store(root).has_snapshot(DAY)
+
+
+def test_archive_refuses_wrong_session(captured):
+    from marketcap.capture import preserve_capture
+
+    root, dest = captured
+    (dest / "manifest.json").unlink()
+    path = dest / "universe.json"
+    bundle = json.loads(path.read_bytes())
+    bundle["captured_at"] = "2026-09-30T15:30:00+00:00"
+    atomic_json(path, bundle)
+    with pytest.raises(DataError, match="Wrong share"):
+        preserve_capture(root, dest)
+    assert not list(root.rglob("manifest.json"))

@@ -172,7 +172,7 @@ marketcap download-closes --tickers AAPL,MSFT,GOOG,GOOGL
 
 Pages Source를 **GitHub Actions**로 설정합니다. `main` 푸시와 수동 실행으로 수집·검증·배포합니다. 데이터는 별도 `data` 브랜치에 보관합니다.
 
-예약은 **한국 시간 화~토 09:00, 09:20**입니다. 두 번째 실행도 마지막 마감일 종가를 재조회하여 정정을 반영합니다. 이전 날짜는 다시 받지 않고 동일한 값은 중복 저장하지 않습니다. 수동 실행에서 `from_date`를 지정하면 과거 종가 보충에 필요한 실행당 요청 한도를 800회로 늘립니다. `resume_backfill`은 같은 기간의 중단된 보충 수집을 이어받습니다. GitHub 예약 실행은 지연되거나 누락될 수 있습니다.
+정기 수집은 **한국 시간 화~토 09:00, 09:20**입니다. 같은 요일 19:10에는 미국 전날 날짜가 최신 확정일이고 상태가 `ok` 또는 `unchanged`이면 건너뜁니다. 그 외에는 NYSE 달력으로 마지막 마감일을 다시 확인해 수집합니다. 두 번째 실행도 마지막 마감일 종가를 재조회하여 정정을 반영합니다. 이전 날짜는 다시 받지 않고 동일한 값은 중복 저장하지 않습니다. 수동 실행에서 `from_date`를 지정하면 과거 종가 보충에 필요한 실행당 요청 한도를 800회로 늘립니다. `resume_backfill`은 같은 기간의 중단된 보충 수집을 이어받습니다. GitHub 예약 실행은 지연되거나 누락될 수 있습니다.
 
 ```yaml
 schedule:
@@ -184,7 +184,19 @@ schedule:
 
 ### 실패한 실행의 마감 원본과 전체 거래일 복구
 
-날짜를 지정하지 않은 장 마감 수집은 순위를 계산하기 전에 종목 원본과 검증한 종가를 러너 임시 디렉터리에 기록합니다. 이후 무결성 검사가 실패해도 Actions의 `closing-실행ID-시도번호` 아티팩트로 14일간 보관합니다. 장중 수집이나 과거 종가 보충에서는 생성하지 않습니다. 수집이 중단되어 `universe.json`만 남으면 진단용으로만 사용합니다. 원본 업로드 실패는 경고로 보고합니다.
+날짜를 지정하지 않은 장 마감 수집은 순위를 계산하기 전에 종목 원본과 검증한 종가를 러너 임시 디렉터리에 기록합니다. 이후 무결성 검사가 실패해도 Actions의 `closing-실행ID-시도번호` 아티팩트로 90일간 보관하도록 요청합니다. 실제 기간은 저장소 정책의 영향을 받습니다. 장중 수집이나 과거 종가 보충에서는 생성하지 않습니다. 수집이 중단되어 `universe.json`만 남으면 진단용으로만 사용합니다. 원본 업로드 실패는 경고로 보고합니다.
+
+무결성 검사를 통과하면 같은 입력을 data 브랜치의 `share-evidence/<거래일>/<매니페스트 SHA-256>/`에도 저장합니다. 마감 원본과 종가를 함께 봉인하고 기존 증빙의 수정·삭제를 차단합니다. 종가가 완성되지 않으면 종목 원본만 봉인합니다. 이 경로에는 수집기가 비밀정보를 제거한 신뢰 가능한 원본만 사용하세요. 외부 API 응답은 여기에 넣지 않습니다.
+
+```bash
+python scripts/recover_missing_sessions.py .marketcap-data/ticker-v2 --dry-run
+python scripts/audit_historical_shares.py .marketcap-data/ticker-v2 --start 2026-12-01 --end 2026-12-31 AAPL GOOG GOOGL SPY
+python scripts/audit_historical_shares.py .marketcap-data/ticker-v2 --provider sparcero --start 2026-12-01 --end 2026-12-31 IVV
+```
+
+`recover_missing_sessions.py`는 기본적으로 읽기 전용입니다. Actions에서는 `--apply`로 비어 있는 거래일에 완전한 마감 원본이 하나뿐이고 충돌이 없을 때 기존 검증을 거쳐 복구합니다. `missing_share_capture`는 독립 보관 원본 부재, `missing_prices`는 종가 묶음 미완성, `multiple_captures`와 `conflict`는 수동 검토 대상입니다. 보류 기록과 기존 번들은 덮어쓰지 않습니다. 기존 1일 복구 명령은 신뢰할 수 있는 원본을 직접 지정할 때 사용합니다.
+
+`audit_historical_shares.py`는 지정한 티커별로 Yahoo 또는 [Sparcero](https://sparcero.com/documentation/etf-details/) 시계열을 조회합니다. 후자는 환경 변수 `SPARCERO_API_KEY`가 필요하며 종목별 API 사용량이 발생합니다. 추정일이나 계산된 ETF 좌수는 제외합니다. 결과는 일치, 불일치, 미제공, 중복값 충돌, 대조 대상 없음으로 구분합니다. 티커 기준 비교만으로 당시 공개 시점과 종목 동일성을 증명할 수 없어 이 값은 순위에 사용하지 않습니다.
 
 `audit_history.py`의 `missing_sessions`는 최초·최종 확정 순위 사이에서 NYSE 휴장일을 제외한 공백입니다. 전체 거래일이 빠졌다면 해당 저장소의 신뢰할 수 있는 실행에서 받은 아티팩트를 별도 디렉터리에 풀고 격리된 data 브랜치 작업본에서 검사합니다. 파일 해시는 손상 여부를 검사하며 출처를 인증하지 않습니다.
 

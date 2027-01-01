@@ -10,6 +10,7 @@ from pathlib import Path
 
 from restore_held_prices import original_capture
 
+from marketcap.capture import verify_archive
 from marketcap.continuity import compare_ranking, complete_evidence
 from marketcap.historical import historical_rows, indexed
 from marketcap.models import DataError, Settings
@@ -138,10 +139,18 @@ def verify_changes(root, allow_restore=False):
     files = set(git("diff", "--name-only", "HEAD", "--", root.name).splitlines())
     files.update(git("ls-files", "--others", "--exclude-standard", "--", root.name).splitlines())
     tracked = set(git("ls-tree", "-r", "--name-only", "HEAD", "--", root.name).splitlines())
+    archives = set()
     for name in sorted(files):
         rel = Path(name).relative_to(root.name)
         path = root / rel
         exists = name in tracked
+        if rel.parts[0] == "share-evidence":
+            if exists or len(rel.parts) != 4:
+                raise DataError(f"Immutable share evidence modified: {name}")
+            if path.parent not in archives:
+                verify_archive(path.parent)
+                archives.add(path.parent)
+            continue
         if (
             exists
             and rel.parts[0] in {"snapshots", "price-evidence", "candidates", "closing-prices"}
