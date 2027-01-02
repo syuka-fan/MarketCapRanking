@@ -11,6 +11,7 @@ from pathlib import Path
 from marketcap.calendar import previous_session, sessions
 from marketcap.continuity import omission_reasons
 from marketcap.market_closes import export_closes
+from marketcap.recalculation import GAP_DAYS, recalculate
 from marketcap.storage import Store, atomic_json, json_bytes
 
 
@@ -127,16 +128,29 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
     prior_day = None
     previous_ranks: dict[str, int] = {}
     latest = None
-    for day in dates:
+    axis_dates = list(sessions(closed_dates[0], closed_dates[-1])) if closed_dates else []
+    recalculated = {}
+    candidates = {d for d in axis_dates if str(d) in GAP_DAYS and str(d) in price_dates}
+    candidates.difference_update(closed_dates)
+    holds = store.load_holds()
+    candidates = {d for d in candidates if str(d) not in holds}
+    for day in sorted(set(dates) | candidates):
         is_provisional = bool(provisional and str(day) == provisional["trade_date"])
-        snapshot = provisional if is_provisional else store.load(day)
-        if revisions and not is_provisional:
+        derived = day in candidates
+        if derived:
+            # Always reference a confirmed snapshot, even across consecutive gaps.
+            document = json.loads((root / "closing-prices" / f"{day}.json").read_bytes())
+            snapshot = recalculate(str(day), latest, document)
+            recalculated[str(day)] = snapshot["shares_as_of"]
+        else:
+            snapshot = provisional if is_provisional else store.load(day)
+        if revisions and not is_provisional and not derived:
             from marketcap.historical_audit import fingerprint
 
             if fingerprint(snapshot) != revisions[str(day)]:
                 raise ValueError("Audit does not match published revision")
         flags_today = flags.get(str(day), {}).copy()
-        if not is_provisional:
+        if not is_provisional and not derived:
             from marketcap.correction import verify_history
 
             verify_history(root, snapshot)
@@ -203,6 +217,8 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
                     for q in quotes[instrument_id]
                 ],
             }
+            if derived:
+                point["shares_as_of"] = snapshot["shares_as_of"]
             if not is_provisional:
                 db.execute(
                     "INSERT INTO history VALUES (?, ?, ?)",
@@ -213,9 +229,12 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             {
                 "comparison_day": str(prior_day) if has_prior else None,
                 "date": day.isoformat(),
-                "is_final_close": not is_provisional,
+                "is_final_close": not is_provisional and not derived,
+                **({"shares_as_of": snapshot["shares_as_of"]} if derived else {}),
                 "rows": rows,
-                "omissions": omission_reasons(snapshot.get("coverage") or {}),
+                "omissions": snapshot["omissions"]
+                if derived
+                else omission_reasons(snapshot.get("coverage") or {}),
                 "coverage": {
                     k: v
                     for k, v in (snapshot.get("coverage") or {}).items()
@@ -232,8 +251,8 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
         )
         prior_day = day
         previous_ranks = {r["instrument_id"]: r["rank"] for r in snapshot["rankings"]}
-        latest = snapshot
-    axis_dates = list(sessions(closed_dates[0], closed_dates[-1])) if closed_dates else []
+        if not derived:
+            latest = snapshot
     for instrument_id in instrument_index:
         points = {
             day: json.loads(point)
@@ -316,7 +335,7 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
             f"instruments/{item['history_file']}" for item in list(instrument_index.values())[:10]
         )
     hashes = {name: hashlib.sha256((destination / name).read_bytes()).hexdigest() for name in files}
-    members = {f"days/{d}.json" for d in dates}
+    members = {f"days/{d}.json" for d in set(dates) | candidates}
     members.update(f"instruments/{r['history_file']}" for r in instrument_index.values())
     members.update(files)
     if price_dates:
@@ -333,6 +352,7 @@ def _export(root: Path, destination: Path, db: sqlite3.Connection) -> None:
         "file_sha256": hashes,
         "manifest_version": 1,
         "dates": [str(d) for d in dates],
+        "recalculated": recalculated,
         "closed_dates": [str(d) for d in closed_dates],
         "price_dates": price_dates,
         "close_history_file": "close-history.csv" if price_dates else None,

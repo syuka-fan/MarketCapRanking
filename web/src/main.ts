@@ -66,8 +66,9 @@ $('app').innerHTML = `
         <div class="controls"><label>비교 종목<select id="top" disabled>${comparisonCounts.map(count => `<option value="${count}">상위 ${count}개</option>`).join('')}</select></label><label>조회 기간<select id="period" disabled><option value="1">1개월</option><option value="3" selected>3개월</option><option value="12">1년</option><option value="all">전체</option></select></label></div></div>
       <div id="selected" class="chips" aria-label="비교 중인 종목"></div>
       <p class="chart-hint">종목 이름에 마우스를 올리거나 키보드로 초점을 맞추면 해당 선이 강조됩니다.</p>
+      <p id="recalc-hint" class="chart-hint" hidden></p>
       <p id="gap-hint" class="chart-hint" hidden></p>
-      <div id="chart" aria-describedby="gap-hint" role="img" aria-label="종목별 거래일 순위 변화 그래프"></div>
+      <div id="chart" aria-describedby="gap-hint recalc-hint" role="img" aria-label="종목별 거래일 순위 변화 그래프"></div>
       <div id="chart-empty" class="chart-empty">첫 거래일 데이터가 준비되면 순위 변화가 표시됩니다.</div>
       <div class="chart-foot"><span id="chart-count">종목별 이력을 누적합니다</span><span>순위 · 낮은 숫자가 상위</span></div>
     </section>
@@ -167,12 +168,16 @@ async function renderChart() {
     if (period !== 'all') start.setUTCMonth(start.getUTCMonth() - Number(period));
     const lower = period === 'all' ? '' : start.toISOString().slice(0, 10);
     const dates = index.axis_dates.filter(d => d <= end && d >= lower);
-    const closed = new Set(index.closed_dates ?? index.dates);
+    const recalculated = index.recalculated ?? {};
+    const ranked = new Set([...(index.closed_dates ?? index.dates), ...Object.keys(recalculated)]);
+    const count = dates.filter(day => recalculated[day]).length;
+    $('recalc-hint').hidden = !count || !companies.length;
+    $('recalc-hint').textContent = `◆ 재계산 ${count}거래일 · 당일 종가에 직전 확정 발행주식 수·ETF 좌수를 곱해 순위를 계산했습니다.`;
     // Only bridge market-wide gaps bounded by two confirmed sessions in view.
     const gaps: [string, string][] = [];
     let previous = -1;
     dates.forEach((day, i) => {
-      if (!closed.has(day)) return;
+      if (!ranked.has(day)) return;
       if (previous >= 0 && i > previous + 1) gaps.push([dates[previous], day]);
       previous = i;
     });
@@ -209,9 +214,10 @@ async function renderChart() {
           const entries = params as { axisValue: string; seriesId: string; color: string }[];
           if (!entries.length) return '';
           const day = entries[0].axisValue;
-          if (!closed.has(day)) return `<strong>${escape(day)} · 순위 미확정</strong>`;
+          if (!ranked.has(day)) return `<strong>${escape(day)} · 순위 미확정</strong>`;
+          const basis = recalculated[day];
           const sorted = [...entries].sort((a, b) => (history.get(a.seriesId)?.[day]?.rank ?? Infinity) - (history.get(b.seriesId)?.[day]?.rank ?? Infinity));
-          return `<strong>${escape(day)} · 미국 거래일</strong><div class="tooltip-list" tabindex="0" role="region" aria-label="거래일별 종목 순위 상세">` + sorted.map(entry => {
+          return `<strong>${escape(day)} · ${basis ? '재계산' : '미국 거래일'}</strong>${basis ? '<div>발행 수 기준일 ' + escape(basis) + '</div>' : ''}<div class="tooltip-list" tabindex="0" role="region" aria-label="거래일별 종목 순위 상세">` + sorted.map(entry => {
             const point = history.get(entry.seriesId)?.[day];
             const company = index.instruments.find(c => c.id === entry.seriesId);
             return point && company ? `<div class="chart-tooltip"><div class="tooltip-heading"><i style="--company-color:${color(entry.seriesId)};--line-type:${lineType(entry.seriesId)}" aria-hidden="true"></i><span>${escape(instrumentLabel(company))}</span><b>${point.rank}위</b></div><small>${cap(point.market_cap_usd)} · ${point.prices.map(p => `${escape(p.ticker)} ${usd.format(p.close)}`).join(' / ')}</small></div>` : '';
@@ -224,9 +230,14 @@ async function renderChart() {
       dataZoom: [{ type: 'inside', filterMode: 'none' }, { type: 'slider', height: 14, bottom: 8, borderColor: 'transparent',
         backgroundColor: '#111c29', fillerColor: '#82ecc319', handleStyle: { color: '#6b9c8d' }, textStyle: { color: '#8998aa' } }],
       series: [...companies.map(c => ({ id: c.id, name: instrumentLabel(c), type: 'line', smooth: false, connectNulls: false,
-        showSymbol: dates.length === 1, symbolSize: 5, lineStyle: { width: companies.length > 20 ? 1.6 : 2.2, type: lineType(c.id) }, itemStyle: { color: color(c.id) },
+        showSymbol: dates.length === 1 || count > 0, showAllSymbol: true, symbolSize: 5, lineStyle: { width: companies.length > 20 ? 1.6 : 2.2, type: lineType(c.id) }, itemStyle: { color: color(c.id) },
         emphasis: { focus: 'series', lineStyle: { width: 4 } },
-        data: dates.map(d => closed.has(d) ? history.get(c.id)?.[d]?.rank ?? null : null) })), ...bridges],
+        data: dates.map(d => {
+          const point = history.get(c.id)?.[d];
+          if (!ranked.has(d) || !point || point.shares_as_of !== recalculated[d]) return null;
+          if (recalculated[d]) return { value: point.rank, symbol: 'diamond', symbolSize: 7 };
+          return count && dates.length > 1 ? { value: point.rank, symbol: 'none' } : point.rank;
+        }) })), ...bridges],
     }, true);
   } catch {
     if (request === chartRequest) notice('일부 종목의 순위 이력을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
@@ -234,6 +245,7 @@ async function renderChart() {
 }
 
 const reasonNames: Record<string, string> = {
+  missing_prior_units: '직전 확정 발행 수 없음', missing_close: '당일 종가 없음',
   price_conflict: '종가 불일치', wrong_date: '거래일 불일치', late_quote: '마감 시각 초과', invalid_shares: '발행주식 수 오류',
   instrument_type_mismatch: '상품 유형 불일치', exchange_mismatch: '거래소 불일치',
   identity_conflict: '종목 식별 불일치', missing_name: '종목명 누락', unquoted: '시세 미수신', left_directory: '대상 명부에서 제외', other: '기타 검증 실패',
@@ -257,8 +269,10 @@ async function loadDay(resetSelection = false) {
   const request = ++dayRequest;
   try {
     const day = $<HTMLSelectElement>('date').value;
-    const result = await json<{ comparison_day?: string | null; rows: Row[]; omissions?: Record<string, string>; coverage?: Partial<Index['coverage']> }>(`days/${day}.json`);
+    const result = await json<{ shares_as_of?: string; comparison_day?: string | null; rows: Row[]; omissions?: Record<string, string>; coverage?: Partial<Index['coverage']> }>(`days/${day}.json`);
     if (request !== dayRequest) return;
+    const basis = index.recalculated?.[day];
+    if (basis !== result.shares_as_of) throw new Error('Mismatched share basis');
     rows = result.rows;
     displayedDate = day;
     showOmissions('omissions', day + ' 순위 제외', result.omissions ?? {});
@@ -276,6 +290,7 @@ async function loadDay(resetSelection = false) {
     }
     const coverage = result.coverage ?? (day === index.dates.at(-1) ? index.coverage : undefined);
     const dayMessages = [];
+    if (basis) dayMessages.push(`${day} 종가와 ${basis} 확정 발행 수로 ${number.format(rows.length)}종목을 재계산했습니다. 이후 수량 변동은 반영되지 않습니다.`);
     const flagged = rows.filter(r => matchesReview(r, 'review')).length;
     const filter = $<HTMLSelectElement>('review-filter');
     const categories = { '': '전체', review: '검토 필요', price: '종가 이력 차이', two: '공급처 차이 2배 이상', ten: '공급처 차이 10배 이상', ...qualityLabels };
@@ -292,7 +307,7 @@ async function loadDay(resetSelection = false) {
     if (flagged) dayMessages.push('검토 표시 ' + number.format(flagged) + '개 · 급변이나 자료 불일치가 감지됐으며 오류 여부는 미확정입니다.');
     const differentCloses = rows.filter(r => r.history_close).length;
     if (differentCloses) dayMessages.push('순위 산정에 쓴 종가와 별도 종가 CSV 값이 다른 종목은 ' + number.format(differentCloses) + '개입니다. 두 원본을 모두 보존했습니다.');
-    if (result.comparison_day) dayMessages.push('순위 변동 기준일 ' + result.comparison_day + '.');
+    if (result.comparison_day) dayMessages.push('순위 변동 기준일 ' + result.comparison_day + (index.recalculated?.[result.comparison_day] ? ' (재계산).' : '.'));
     if (rows.some(r => r.change_state === 'gap')) dayMessages.push('직전 거래일 순위가 없어 순위 변동을 계산하지 않았습니다.');
     if (coverage?.directory_eligible) {
       dayMessages.push(day + ' 대상 ' + number.format(coverage.directory_eligible) + '개 중 ' + number.format(rows.length) + '개를 순위에 포함했습니다. 반영률 ' + (100 * rows.length / coverage.directory_eligible).toFixed(2) + '%.');
@@ -306,11 +321,11 @@ async function loadDay(resetSelection = false) {
     dayNotice = dayMessages.join(' ');
     $('price-heading').textContent = provisional ? '장중 가격 (잠정)' : '본장 종가';
     $('price-basis').textContent = provisional ? 'USD · 장중·잠정 기준' : 'USD · 본장 종가 기준';
-    $('table-heading').textContent = provisional ? '시가총액 순위 · 장중·잠정' : '시가총액 순위';
+    $('table-heading').textContent = basis ? '시가총액 순위 · 재계산' : provisional ? '시가총액 순위 · 장중·잠정' : '시가총액 순위';
     notice(provisional ? '장중·잠정 데이터입니다. 실시간 스트리밍이 아닌 수집 시점의 값이며, 종가·시가총액은 장 마감까지 바뀔 수 있습니다. 종가 이력에는 포함하지 않습니다.' : '');
     pageSize = 50;
     if (resetSelection) selected = new Set(rows.slice(0, Number($<HTMLSelectElement>('top').value)).map(r => r.instrument_id));
-    $('asof-date').textContent = day.replaceAll('-', '.');
+    $('asof-date').textContent = day.replaceAll('-', '.') + (basis ? ' · 재계산' : '');
     $('stat-companies').textContent = number.format(rows.length);
     $('stat-cap').textContent = cap(rows.reduce((sum, r) => sum + r.market_cap_usd, 0));
     renderTable();
@@ -373,7 +388,8 @@ async function boot() {
     }
     if (!index.dates.length) { showEmpty(); return; }
     const latest = index.dates.at(-1)!;
-    $<HTMLSelectElement>('date').innerHTML = [...index.dates].reverse().map(d => `<option value="${escape(d)}">${escape(d)}${d === index.provisional_date ? ' · 장중·잠정' : ''}</option>`).join('');
+    const recalculated = Object.keys(index.recalculated ?? {});
+    $<HTMLSelectElement>('date').innerHTML = [...index.dates, ...recalculated].sort().reverse().map(d => `<option value="${escape(d)}">${escape(d)}${index.recalculated?.[d] ? ' · 재계산' : d === index.provisional_date ? ' · 장중·잠정' : ''}</option>`).join('');
     for (const id of ['date', 'search', 'top', 'period']) ($<HTMLInputElement>(id)).disabled = false;
     const closedDates = index.closed_dates ?? index.dates;
     if (index.provisional_date && closedDates.length) {
@@ -394,7 +410,8 @@ async function boot() {
     $('source').textContent = `${index.is_demo ? 'FICTIONAL DEMO' : 'YAHOO · TRADINGVIEW · KIS 명부'} · USD`;
     const messages = [];
     const closedSet = new Set(closedDates);
-    const gaps = index.axis_dates.filter(d => closedDates.length && d >= closedDates[0] && d <= closedDates.at(-1)! && !closedSet.has(d));
+    const gaps = index.axis_dates.filter(d => closedDates.length && d >= closedDates[0] && d <= closedDates.at(-1)! && !closedSet.has(d) && !index.recalculated?.[d]);
+    if (recalculated.length) messages.push('재계산 ' + recalculated.length + '거래일 · 당일 종가 × 직전 확정 발행 수.');
     if (gaps.length) {
       const withPrices = gaps.filter(d => priceDates.includes(d));
       messages.push('순위 미확정 ' + gaps.length + '거래일 · ' + gaps.join(', ') + '. 이 중 종가만 보관한 날은 ' + withPrices.length + '일입니다.');

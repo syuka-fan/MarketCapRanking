@@ -195,3 +195,32 @@ test('individual absences and missing endpoints do not create links', async ({ p
   await expect(page.locator('#chart-count')).toHaveText('10개 종목 · 7개 거래일');
   await expect(page.locator('#gap-hint')).toBeHidden();
 });
+
+test('repriced dates show actual calculated rows in the chart and date picker', async ({ page }) => {
+  const fixture = createMarketFixture(12, 7);
+  const dates = fixture.index.dates;
+  fixture.index.axis_dates = [...dates];
+  const [day] = dates.splice(3, 1);
+  const basis = dates[2];
+  fixture.index.recalculated = { [day]: basis };
+  for (const points of Object.values(fixture.histories)) {
+    if (points[day]) points[day].shares_as_of = basis;
+  }
+  Object.assign(fixture.days[day], { shares_as_of: basis });
+  await mockMarket(page, fixture);
+  await page.goto('/');
+  await expect(page.locator('#recalc-hint')).toContainText('재계산 1거래일');
+  await expect(page.locator('#gap-hint')).toBeHidden();
+  await expect(page.locator('#notice')).not.toContainText('순위 미확정');
+  const chart = page.locator('#chart');
+  await chart.scrollIntoViewIfNeeded();
+  const box = (await chart.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + 80);
+  await expect(page.locator('.rank-tooltip')).toContainText(day + ' · 재계산');
+  await expect(page.locator('.rank-tooltip')).toContainText('발행 수 기준일 ' + basis);
+  await expect(page.locator('.chart-tooltip').first()).toContainText('1위');
+  await page.locator('#date').selectOption(day);
+  await expect(page.locator('#table-heading')).toContainText('재계산');
+  await expect(page.locator('#notice')).toContainText(basis + ' 확정 발행 수');
+  await expect(page.locator('#rows tr')).toHaveCount(fixture.days[day].rows.length);
+});

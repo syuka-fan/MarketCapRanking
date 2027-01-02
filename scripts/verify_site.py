@@ -81,6 +81,13 @@ def verify_manifest(index, read, location, remote, rotation, hashes):
     entries = manifest["files"]
     assert manifest["version"] == index["manifest_version"] == 1
     expected = {f"days/{d}.json" for d in index["dates"]}
+    derived = index.get("recalculated", {})
+    assert not set(derived).intersection(index["dates"])
+    for day, basis in derived.items():
+        assert day in index["axis_dates"] and day in index["price_dates"]
+        assert basis == max(d for d in index["closed_dates"] if d < day)
+        assert day < index["closed_dates"][-1]
+        expected.add(f"days/{day}.json")
     histories = {i["history_file"]: i["id"] for i in index["instruments"]}
     assert len(histories) == len(index["instruments"]) == len(set(histories.values()))
     expected.update("instruments/" + name for name in histories)
@@ -120,9 +127,21 @@ def verify_manifest(index, read, location, remote, rotation, hashes):
         assert hashlib.sha256(path.read_bytes()).hexdigest() == meta["sha256"], f"Modified {name}"
     # Reconcile the two projections without keeping all daily documents in RAM.
     points = {}
-    for day in index["closed_dates"]:
+    prices = {}
+    prior = {}
+    if derived:
+        with (root / "close-history.csv").open(encoding="utf-8", newline="") as stream:
+            for item in csv.DictReader(stream):
+                if item["trade_date"] in derived:
+                    prices[item["trade_date"], item["ticker"]] = Decimal(item["close"])
+    for day in sorted(set(index["closed_dates"]) | set(derived)):
         document = json.loads((root / "days" / f"{day}.json").read_bytes())
-        assert document["date"] == day and document["is_final_close"]
+        assert document["date"] == day and document["is_final_close"] == (day not in derived)
+        assert document.get("shares_as_of") == derived.get(day)
+        if day in derived:
+            assert document["rows"]
+        elif day in derived.values():
+            prior = {r["ticker"]: r for r in document["rows"]}
         previous = None
         seen = set()
         for i, row in enumerate(document["rows"], 1):
@@ -137,6 +156,19 @@ def verify_manifest(index, read, location, remote, rotation, hashes):
             seen.add(ticker)
             (price,) = row["prices"]
             assert price["ticker"] == ticker and price["close"] > 0
+            if day in derived:
+                assert price["trade_date"] == day
+                assert Decimal(str(price["close"])) == prices[day, ticker]
+                assert row["shares_as_of"] == derived[day]
+                assert row["method"] == "close_x_prior_confirmed_units"
+                for field in (
+                    "instrument_id",
+                    "issuer_id",
+                    "security_type",
+                    "shares_outstanding",
+                    "shares_source",
+                ):
+                    assert row[field] == prior[ticker][field], f"Changed prior {field}"
             calc = (Decimal(str(price["close"])) * Decimal(row["shares_outstanding"])).quantize(
                 Decimal(".01"), rounding=ROUND_HALF_UP
             )
@@ -148,6 +180,7 @@ def verify_manifest(index, read, location, remote, rotation, hashes):
         history = json.loads((root / "instruments" / name).read_bytes())
         for day, row in history.items():
             (price,) = row["prices"]
+            assert row.get("shares_as_of") == derived.get(day)
             assert points.pop((instrument, day), None) == (
                 row["rank"],
                 row["market_cap_usd"],
@@ -260,7 +293,12 @@ def verify(
                 assert price.get("quote_date", "") <= provisional, "Future quote date"
     for filename in histories:
         history = json.loads(read(filename))
-        assert set(history) <= set(closed), "Non-closing point found in company history"
+        derived = index.get("recalculated", {})
+        assert set(history) <= set(closed) | set(derived), (
+            "Non-closing point found in company history"
+        )
+        for day, point in history.items():
+            assert point.get("shares_as_of") == derived.get(day)
     rankings = list(csv.DictReader(io.StringIO(read("latest-rankings.csv"))))
     prices = list(csv.DictReader(io.StringIO(read("latest-prices.csv"))))
     assert len(rankings) == len(rows), "CSV company count differs from the table"

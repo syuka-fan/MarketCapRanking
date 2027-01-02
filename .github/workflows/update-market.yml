@@ -222,8 +222,6 @@ jobs:
               added = sorted(set(missing_sessions) - known)
               if added:
                   print("::warning::New gaps in confirmed rankings " + ", ".join(added))
-              if len(missing_sessions) > len(added):
-                  print(f"::warning::{len(missing_sessions)-len(added)} known trading sessions without confirmed rankings")
               audit = Path(os.environ["RUNNER_TEMP"]) / "audit.json"
               if audit.is_file():
                   report = json.loads(audit.read_bytes())
@@ -366,6 +364,13 @@ jobs:
           from pathlib import Path
           data = json.loads(Path('web/dist/data/index.json').read_text())
           assert data['is_demo'] is False, 'Refusing to publish fictional test data'
+          reviewed = set(json.loads(Path("config/reviewed_gaps.json").read_bytes()))
+          calculated = set(data["recalculated"])
+          missing = reviewed - set(data["closed_dates"]) - calculated
+          if missing:
+              print("::warning::Reviewed sessions still missing from chart " + ", ".join(sorted(missing)))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f"- Confirmed sessions {len(data['closed_dates'])} · recalculated from daily closes and previous confirmed units {len(calculated)} · reviewed gaps still unfilled {len(missing)}", file=summary)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f"ranking_date={data['dates'][-1]}\n")
               output.write(f"publication_id={data['publication_id']}\n")

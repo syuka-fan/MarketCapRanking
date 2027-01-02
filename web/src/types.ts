@@ -1,5 +1,5 @@
 export interface Price { ticker: string; close: number; quote_date?: string; quoted_at?: string; carried?: string | null }
-export interface Point { rank: number; market_cap_usd: number; prices: Price[] }
+export interface Point { shares_as_of?: string; rank: number; market_cap_usd: number; prices: Price[] }
 export interface Instrument { id: string; name: string; tickers: string[]; history_file: string }
 export interface Row extends Point {
   instrument_id: string;
@@ -17,6 +17,7 @@ export interface Row extends Point {
 export interface Index {
   schema_version: number;
   dates: string[];
+  recalculated?: Record<string, string>;
   closed_dates?: string[];
   price_dates?: string[];
   close_history_file?: string | null;
