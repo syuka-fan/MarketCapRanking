@@ -152,3 +152,46 @@ test('provider comparison filters retain published ranks and work with search', 
   await page.locator('#search').fill(rows[4].ticker);
   await expect(page.locator('#rows tr')).toHaveCount(1);
 });
+
+test('dashed links span unconfirmed sessions without inventing daily ranks', async ({ page }) => {
+  const fixture = createMarketFixture(12, 7);
+  const dates = fixture.index.dates;
+  fixture.index.axis_dates = [...dates];
+  // Keep stale history points on purpose. The confirmed calendar must take priority.
+  const missing = dates.splice(2, 3);
+  await mockMarket(page, fixture);
+  await page.goto('/');
+  await expect(page.locator('#gap-hint')).toBeVisible();
+  const chart = page.locator('#chart');
+  await chart.scrollIntoViewIfNeeded();
+  const box = (await chart.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + 100);
+  await expect(page.locator('.rank-tooltip')).toHaveText(missing[1] + ' · 순위 미확정');
+  await page.mouse.move(box.x + 2, box.y - 20);
+  // Sample the middle of the missing interval, away from both real endpoints.
+  await expect.poll(() => chart.locator('canvas').first().evaluate((canvas: HTMLCanvasElement) => {
+    const { width, height } = canvas;
+    const pixels = canvas.getContext('2d')!.getImageData(Math.floor(width * .45), 16, 80, height - 90).data;
+    let colored = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i + 3] > 70 && Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) > 170) colored++;
+    }
+    return colored;
+  })).toBeGreaterThan(100);
+  await page.mouse.move(box.x + box.width * 0.83, box.y + 100);
+  await expect(page.locator('.chart-tooltip')).toHaveCount(10);
+  await page.locator('#date').selectOption(dates[1]);
+  await expect(page.locator('#gap-hint')).toBeHidden();
+});
+
+test('individual absences and missing endpoints do not create links', async ({ page }) => {
+  const fixture = createMarketFixture(12, 7);
+  const dates = fixture.index.dates;
+  fixture.index.axis_dates = [...dates];
+  dates.splice(2, 1);
+  for (const points of Object.values(fixture.histories)) delete points[dates[2]];
+  await mockMarket(page, fixture);
+  await page.goto('/');
+  await expect(page.locator('#chart-count')).toHaveText('10개 종목 · 7개 거래일');
+  await expect(page.locator('#gap-hint')).toBeHidden();
+});

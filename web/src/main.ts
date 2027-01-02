@@ -66,7 +66,8 @@ $('app').innerHTML = `
         <div class="controls"><label>비교 종목<select id="top" disabled>${comparisonCounts.map(count => `<option value="${count}">상위 ${count}개</option>`).join('')}</select></label><label>조회 기간<select id="period" disabled><option value="1">1개월</option><option value="3" selected>3개월</option><option value="12">1년</option><option value="all">전체</option></select></label></div></div>
       <div id="selected" class="chips" aria-label="비교 중인 종목"></div>
       <p class="chart-hint">종목 이름에 마우스를 올리거나 키보드로 초점을 맞추면 해당 선이 강조됩니다.</p>
-      <div id="chart" role="img" aria-label="종목별 거래일 순위 변화 그래프"></div>
+      <p id="gap-hint" class="chart-hint" hidden></p>
+      <div id="chart" aria-describedby="gap-hint" role="img" aria-label="종목별 거래일 순위 변화 그래프"></div>
       <div id="chart-empty" class="chart-empty">첫 거래일 데이터가 준비되면 순위 변화가 표시됩니다.</div>
       <div class="chart-foot"><span id="chart-count">종목별 이력을 누적합니다</span><span>순위 · 낮은 숫자가 상위</span></div>
     </section>
@@ -166,6 +167,31 @@ async function renderChart() {
     if (period !== 'all') start.setUTCMonth(start.getUTCMonth() - Number(period));
     const lower = period === 'all' ? '' : start.toISOString().slice(0, 10);
     const dates = index.axis_dates.filter(d => d <= end && d >= lower);
+    const closed = new Set(index.closed_dates ?? index.dates);
+    // Only bridge market-wide gaps bounded by two confirmed sessions in view.
+    const gaps: [string, string][] = [];
+    let previous = -1;
+    dates.forEach((day, i) => {
+      if (!closed.has(day)) return;
+      if (previous >= 0 && i > previous + 1) gaps.push([dates[previous], day]);
+      previous = i;
+    });
+    const bridges = companies.flatMap(c => {
+      const points = history.get(c.id)!;
+      const data = gaps.flatMap(([from, to]) => {
+        if (!points[from] || !points[to]) return [];
+        // A null separator keeps unrelated gaps and missing listings disconnected.
+        return [[from, points[from].rank], [to, points[to].rank], [to, null]];
+      });
+      return data.length ? [{
+        id: 'gap:' + c.id, type: 'line', data, showSymbol: false, silent: true,
+        tooltip: { show: false, trigger: 'none' }, connectNulls: false, animation: false,
+        lineStyle: { color: color(c.id), width: 2, type: [4, 3], opacity: 0.72 },
+        emphasis: { lineStyle: { width: 4, opacity: 1 } },
+      }] : [];
+    });
+    $('gap-hint').hidden = !bridges.length;
+    $('gap-hint').textContent = '옅은 점선은 순위 미확정 기간의 앞뒤 확정 순위를 연결합니다. 해당 기간의 실제 순위는 알 수 없습니다.';
     $('chart-empty').hidden = companies.length > 0 && dates.length > 0;
     $('chart-empty').textContent = dates.length ? '순위표의 + 버튼으로 비교할 종목을 선택하세요.' : index.price_dates?.length ? `종가 ${index.price_dates.length}거래일은 CSV로 제공됩니다. 당시 발행수가 확인되는 시가총액·순위부터 그래프에 기록합니다.` : '장중·잠정 순위는 이력에서 제외됩니다. 첫 장 마감 후 종가 기록을 시작합니다.';
     $('chart-count').textContent = `${companies.length}개 종목 · ${dates.length}개 거래일`;
@@ -183,6 +209,7 @@ async function renderChart() {
           const entries = params as { axisValue: string; seriesId: string; color: string }[];
           if (!entries.length) return '';
           const day = entries[0].axisValue;
+          if (!closed.has(day)) return `<strong>${escape(day)} · 순위 미확정</strong>`;
           const sorted = [...entries].sort((a, b) => (history.get(a.seriesId)?.[day]?.rank ?? Infinity) - (history.get(b.seriesId)?.[day]?.rank ?? Infinity));
           return `<strong>${escape(day)} · 미국 거래일</strong><div class="tooltip-list" tabindex="0" role="region" aria-label="거래일별 종목 순위 상세">` + sorted.map(entry => {
             const point = history.get(entry.seriesId)?.[day];
@@ -196,10 +223,10 @@ async function renderChart() {
         axisLabel: { color: '#8998aa', formatter: '{value}위' }, splitLine: { lineStyle: { color: '#202c3b', type: 'dashed' } } },
       dataZoom: [{ type: 'inside', filterMode: 'none' }, { type: 'slider', height: 14, bottom: 8, borderColor: 'transparent',
         backgroundColor: '#111c29', fillerColor: '#82ecc319', handleStyle: { color: '#6b9c8d' }, textStyle: { color: '#8998aa' } }],
-      series: companies.map(c => ({ id: c.id, name: instrumentLabel(c), type: 'line', smooth: false, connectNulls: false,
+      series: [...companies.map(c => ({ id: c.id, name: instrumentLabel(c), type: 'line', smooth: false, connectNulls: false,
         showSymbol: dates.length === 1, symbolSize: 5, lineStyle: { width: companies.length > 20 ? 1.6 : 2.2, type: lineType(c.id) }, itemStyle: { color: color(c.id) },
         emphasis: { focus: 'series', lineStyle: { width: 4 } },
-        data: dates.map(d => history.get(c.id)?.[d]?.rank ?? null) })),
+        data: dates.map(d => closed.has(d) ? history.get(c.id)?.[d]?.rank ?? null : null) })), ...bridges],
     }, true);
   } catch {
     if (request === chartRequest) notice('일부 종목의 순위 이력을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
@@ -316,7 +343,7 @@ for (const eventName of ['pointerover', 'focusin']) $('selected').addEventListen
   const target = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-company]');
   if (!target?.dataset.company) return;
   chart.dispatchAction({ type: 'downplay' });
-  chart.dispatchAction({ type: 'highlight', seriesId: target.dataset.company });
+  chart.dispatchAction({ type: 'highlight', seriesId: [target.dataset.company, 'gap:' + target.dataset.company] });
 });
 for (const eventName of ['pointerleave', 'focusout']) $('selected').addEventListener(eventName, () => {
   chart.dispatchAction({ type: 'downplay' });

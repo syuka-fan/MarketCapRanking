@@ -53,6 +53,8 @@ select { padding-right: 24px; }
 .chart-hint { margin: 10px 28px 0; color: var(--muted); font-size: 10px; line-height: 1.7; }
 .chart-panel { position: relative; }#chart { height: var(--comparison-height, 350px); margin: 13px 16px 0; }
 .chart-empty { position: absolute; top: 60%; left: 0; right: 0; text-align: center; color: var(--muted); font-size: 12px; padding: 15px; pointer-events: none; }
+#gap-hint { margin-top: 3px; color: #a7bcd0; }
+#gap-hint::before { content: ""; display: inline-block; width: 24px; margin-right: 6px; vertical-align: middle; border-top: 2px dashed currentColor; opacity: .72; }
 .chart-foot, .table-foot { border-top: 1px solid var(--border); padding: 13px 28px; color: #7f8fa3; font-size: 10px; display: flex; justify-content: space-between; gap: 16px; }
 .rank-tooltip { max-width: calc(100% - 24px); white-space: normal !important; }
 .rank-tooltip > strong { display: block; font-size: 12px; padding-bottom: 5px; }
